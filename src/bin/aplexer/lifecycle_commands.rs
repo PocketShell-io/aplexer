@@ -282,7 +282,14 @@ pub(crate) fn cmd_kill(paths: &Paths, args: KillArgs, json_output: bool) -> Resu
     let result = match rpc {
         Ok(result) => result,
         Err(error) => {
-            return handle_failed_kill_rpc(paths, &record, error, signal, args.grace_ms, json_output)
+            return handle_failed_kill_rpc(
+                paths,
+                &record,
+                error,
+                signal,
+                args.grace_ms,
+                json_output,
+            )
         }
     };
     let survivors = result

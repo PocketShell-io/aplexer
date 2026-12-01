@@ -871,12 +871,18 @@ fn foreign_processes_warning_names_the_survivors_and_sticks() {
             command: None,
         },
     ];
-    assert!(crate::warnings::record_foreign_processes_warning(&paths, &record, &survivors).unwrap());
+    assert!(
+        crate::warnings::record_foreign_processes_warning(&paths, &record, &survivors).unwrap()
+    );
 
     let warning = load_warning_for(&paths, record.id).expect("warning written");
     assert_eq!(warning.kind, WarningKind::ForeignProcesses);
     assert_eq!(warning.kind.as_str(), "foreign_processes");
-    assert!(warning.detail.contains("2 process(es)"), "{}", warning.detail);
+    assert!(
+        warning.detail.contains("2 process(es)"),
+        "{}",
+        warning.detail
+    );
     assert!(
         warning
             .detail
@@ -888,22 +894,20 @@ fn foreign_processes_warning_names_the_survivors_and_sticks() {
 
     // Write-if-absent: the second call reports "nothing created" and the
     // original file stands.
-    let first = std::fs::read_to_string(paths.warnings_dir().join(format!("{}.json", record.id)))
-        .unwrap();
-    assert!(!crate::warnings::record_foreign_processes_warning(
-        &paths, &record, &survivors
-    )
-    .unwrap());
-    let second = std::fs::read_to_string(paths.warnings_dir().join(format!("{}.json", record.id)))
-        .unwrap();
+    let first =
+        std::fs::read_to_string(paths.warnings_dir().join(format!("{}.json", record.id))).unwrap();
+    assert!(
+        !crate::warnings::record_foreign_processes_warning(&paths, &record, &survivors).unwrap()
+    );
+    let second =
+        std::fs::read_to_string(paths.warnings_dir().join(format!("{}.json", record.id))).unwrap();
     assert_eq!(first, second);
 
     // An acknowledged warning never comes back.
     acknowledge_warnings(&paths, &[record.id]).unwrap();
-    assert!(!crate::warnings::record_foreign_processes_warning(
-        &paths, &record, &survivors
-    )
-    .unwrap());
+    assert!(
+        !crate::warnings::record_foreign_processes_warning(&paths, &record, &survivors).unwrap()
+    );
     assert!(load_warning_for(&paths, record.id).is_none());
 }
 
@@ -913,11 +917,6 @@ fn no_foreign_processes_no_warning() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
     let record = registry_fixture(&paths, PathBuf::from("/tmp/aplexer-clean"), "clean");
-    assert!(!crate::warnings::record_foreign_processes_warning(
-        &paths,
-        &record,
-        &[],
-    )
-    .unwrap());
+    assert!(!crate::warnings::record_foreign_processes_warning(&paths, &record, &[],).unwrap());
     assert!(load_warning_for(&paths, record.id).is_none());
 }

@@ -80,7 +80,8 @@ impl DescendantTeardown {
     #[cfg(unix)]
     fn note_survivor(&mut self, pid: u32) {
         if !self.survivors.iter().any(|known| known.pid == pid) {
-            self.survivors.push(crate::process::ForeignProcess::capture(pid));
+            self.survivors
+                .push(crate::process::ForeignProcess::capture(pid));
         }
     }
 
@@ -319,7 +320,11 @@ mod unix_tests {
             "no survivor in a single-user tree: {:?}",
             teardown.survivors
         );
-        assert!(teardown.signalled >= 2, "signalled {:?}", teardown.signalled);
+        assert!(
+            teardown.signalled >= 2,
+            "signalled {:?}",
+            teardown.signalled
+        );
         first.kill().ok();
         second.kill().ok();
         first.wait().ok();
@@ -336,10 +341,16 @@ mod unix_tests {
         teardown.note_survivor(std::process::id());
         assert_eq!(teardown.survivors.len(), 1, "dedup by pid");
         let rendered = teardown.survivors[0].to_string();
+        // Details come from /proc, which only Linux exposes; elsewhere the
+        // capture degrades to the bare pid by design (see
+        // `foreign_process_details`).
+        #[cfg(target_os = "linux")]
         assert!(
             rendered.starts_with(&format!("pid {} (", std::process::id())),
             "{rendered}"
         );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(rendered, format!("pid {}", std::process::id()));
 
         let bare = crate::process::ForeignProcess {
             pid: 42,

@@ -81,9 +81,8 @@ pub(super) fn kill_until_empty(
 pub(super) fn cleanup_after_lifecycle_failure(runtime: &WorkerRuntime) -> Result<()> {
     let _serialized = lock(&runtime.kill_gate)?;
     let cgroup = lock(&runtime.cgroup)?.clone();
-    let survivors =
-        kill_until_empty(cgroup.as_ref(), Instant::now() + DESCENDANT_KILL_TIMEOUT)
-            .context("failed lifecycle containment")?;
+    let survivors = kill_until_empty(cgroup.as_ref(), Instant::now() + DESCENDANT_KILL_TIMEOUT)
+        .context("failed lifecycle containment")?;
     runtime.note_foreign(&survivors);
     if let Ok(mut state) = runtime.workload.lock() {
         state.running = false;

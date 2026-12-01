@@ -258,8 +258,7 @@ mod linux {
     /// symmetry with the other platforms, whose `procs` still reach it.
     #[allow(dead_code)]
     pub(crate) fn descendant_pids(root: u32) -> Result<Vec<u32>> {
-        walk_descendants(root, None, None, CensusMode::All, classify_signalability)
-            .map(census_pids)
+        walk_descendants(root, None, None, CensusMode::All, classify_signalability).map(census_pids)
     }
 
     /// `descendant_pids` for a bounded teardown: checks `deadline` before every
@@ -548,7 +547,11 @@ mod linux {
             let census =
                 census_descendants(std::process::id(), None, None).expect("census of real tree");
             assert!(census.ours.contains(&first.id()), "ours: {:?}", census.ours);
-            assert!(census.ours.contains(&second.id()), "ours: {:?}", census.ours);
+            assert!(
+                census.ours.contains(&second.id()),
+                "ours: {:?}",
+                census.ours
+            );
             assert!(
                 census.foreign.is_empty(),
                 "nothing foreign in a single-user tree: {:?}",
@@ -581,9 +584,8 @@ mod linux {
             wait_for_children(std::process::id(), 1);
             let deadline = Instant::now() + Duration::from_secs(5);
             let grandchildren = loop {
-                let found =
-                    read_direct_children(Path::new(DEFAULT_PROC_ROOT), middle_pid, None)
-                        .expect("read children of the middle process");
+                let found = read_direct_children(Path::new(DEFAULT_PROC_ROOT), middle_pid, None)
+                    .expect("read children of the middle process");
                 if !found.is_empty() {
                     break found;
                 }
@@ -892,8 +894,7 @@ mod macos_impl {
     /// containment consumers read [`census_descendants`].
     #[allow(dead_code)]
     pub(crate) fn descendant_pids(root: u32) -> Result<Vec<u32>> {
-        walk_descendants(root, None, None, CensusMode::All, classify_signalability)
-            .map(census_pids)
+        walk_descendants(root, None, None, CensusMode::All, classify_signalability).map(census_pids)
     }
 
     /// `descendant_pids` for a bounded teardown: checks `deadline` before

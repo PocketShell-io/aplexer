@@ -748,7 +748,10 @@ impl WorkerRuntime {
                 cg.kill_all_until(cleanup_deadline)?;
                 return Ok(teardown);
             }
-            teardown.absorb(kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)?);
+            teardown.absorb(kill_descendants(
+                std::process::id(),
+                DESCENDANT_KILL_TIMEOUT,
+            )?);
             self.note_foreign(&teardown.survivors);
         }
         Ok(teardown)

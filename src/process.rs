@@ -7,9 +7,9 @@
 use anyhow::{anyhow, Context};
 use anyhow::{bail, Result};
 use std::env;
-use std::fmt;
 #[cfg(unix)]
 use std::ffi::CString;
+use std::fmt;
 #[cfg(unix)]
 use std::fs::{self, File};
 #[cfg(unix)]

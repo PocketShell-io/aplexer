@@ -184,7 +184,9 @@ impl StartupGuard {
                         );
                     }
                     Ok(_) => {}
-                    Err(error) => cleanup_failures.push(format!("kill startup descendants: {error:#}")),
+                    Err(error) => {
+                        cleanup_failures.push(format!("kill startup descendants: {error:#}"))
+                    }
                 }
             }
         }
