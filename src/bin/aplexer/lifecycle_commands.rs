@@ -198,8 +198,18 @@ fn remove_finished_record(
 /// finalization. Give it a moment so `a kill` returns with the session
 /// already gone from `a list` (a client that kills-then-lists must never
 /// observe the exited corpse the old behavior left behind), and say so
-/// plainly on the two outcomes where the record is still there.
-fn report_kill_outcome(paths: &Paths, record: &SessionRecord, signal: i32, json_output: bool) {
+/// plainly on the two outcomes where the record is still there. The worker's
+/// `survivors` -- foreign processes the kernel refused signals for -- go to
+/// stderr rather than the JSON alone, for the same reason `a forget` prints
+/// its workload-may-survive line there: closing a session must not need a
+/// flag to learn the tree was not fully contained.
+fn report_kill_outcome(
+    paths: &Paths,
+    record: &SessionRecord,
+    signal: i32,
+    survivors: &[serde_json::Value],
+    json_output: bool,
+) {
     let removed = wait_for_kill_record_removal(paths, record.id);
     match removed {
         KillRecordOutcome::Removed => {}
@@ -212,6 +222,18 @@ fn report_kill_outcome(paths: &Paths, record: &SessionRecord, signal: i32, json_
             record.id
         ),
     }
+    if !survivors.is_empty() {
+        eprintln!(
+            "a: killed session {}, but {} process(es) owned by another user are still running and were not signalled: {}",
+            record.id,
+            survivors.len(),
+            survivors
+                .iter()
+                .map(survivor_summary)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
     if json_output {
         println!(
             "{}",
@@ -219,8 +241,21 @@ fn report_kill_outcome(paths: &Paths, record: &SessionRecord, signal: i32, json_
                 "id": record.id,
                 "signal": signal,
                 "record_removed": removed == KillRecordOutcome::Removed,
+                "survivors": survivors,
             })
         );
+    }
+}
+
+/// `pid NNN (command)` for the human survivor list, `pid NNN` when the
+/// worker could not read a command line.
+fn survivor_summary(survivor: &serde_json::Value) -> String {
+    let pid = survivor.get("pid").and_then(serde_json::Value::as_u64);
+    let command = survivor.get("command").and_then(serde_json::Value::as_str);
+    match (pid, command) {
+        (Some(pid), Some(command)) => format!("pid {pid} ({command})"),
+        (Some(pid), None) => format!("pid {pid}"),
+        (None, _) => String::new(),
     }
 }
 
@@ -244,10 +279,18 @@ pub(crate) fn cmd_kill(paths: &Paths, args: KillArgs, json_output: bool) -> Resu
         aplexer::api::kill_response_timeout(grace),
     )
     .map(|(_, result)| result);
-    if let Err(error) = rpc {
-        return handle_failed_kill_rpc(paths, &record, error, signal, args.grace_ms, json_output);
-    }
-    report_kill_outcome(paths, &record, signal, json_output);
+    let result = match rpc {
+        Ok(result) => result,
+        Err(error) => {
+            return handle_failed_kill_rpc(paths, &record, error, signal, args.grace_ms, json_output)
+        }
+    };
+    let survivors = result
+        .get("survivors")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    report_kill_outcome(paths, &record, signal, &survivors, json_output);
     Ok(())
 }
 

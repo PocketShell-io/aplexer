@@ -32,30 +32,41 @@ pub(super) enum LifeEvent {
 /// or `deadline` passes. Repeating the kill closes the fork-vs-scan window;
 /// reaping between passes keeps zombies from reading as live members. Only
 /// an observed empty domain is proof, so a deadline is an error, never a
-/// quiet success.
+/// quiet success. Empty domain means "nothing signalable remains": the
+/// foreign survivors the passes refused to signal come back in the answer
+/// for the caller to report.
 ///
 /// The caller must already have waited on every child it owns itself (the
 /// workload leader in particular): `reap_adopted_children` names `-1`, and
 /// would otherwise hand that leader's exit status to a thread that
 /// discards it.
-pub(super) fn kill_until_empty(cgroup: Option<&Cgroup>, deadline: Instant) -> Result<()> {
+pub(super) fn kill_until_empty(
+    cgroup: Option<&Cgroup>,
+    deadline: Instant,
+) -> Result<Vec<ForeignProcess>> {
+    let mut survivors: Vec<ForeignProcess> = Vec::new();
     loop {
         match cgroup {
             Some(cgroup) => cgroup
                 .kill_all_until(deadline)
                 .context("kill containment cgroup")?,
             None => {
-                signal_descendants(std::process::id(), KILL_SIGNAL)
+                let teardown = signal_descendants(std::process::id(), KILL_SIGNAL)
                     .context("kill contained descendants")?;
+                teardown.survivors.iter().for_each(|survivor| {
+                    if !survivors.iter().any(|known| known.pid == survivor.pid) {
+                        survivors.push(survivor.clone());
+                    }
+                });
             }
         }
         reap_adopted_children().context("reap contained descendants")?;
         let populated = match cgroup {
             Some(cgroup) => cgroup.populated()?,
-            None => !descendant_pids(std::process::id())?.is_empty(),
+            None => !census_descendants(std::process::id())?.ours.is_empty(),
         };
         if !populated {
-            return Ok(());
+            return Ok(survivors);
         }
         if Instant::now() >= deadline {
             bail!("timed out proving containment empty");
@@ -70,8 +81,10 @@ pub(super) fn kill_until_empty(cgroup: Option<&Cgroup>, deadline: Instant) -> Re
 pub(super) fn cleanup_after_lifecycle_failure(runtime: &WorkerRuntime) -> Result<()> {
     let _serialized = lock(&runtime.kill_gate)?;
     let cgroup = lock(&runtime.cgroup)?.clone();
-    kill_until_empty(cgroup.as_ref(), Instant::now() + DESCENDANT_KILL_TIMEOUT)
-        .context("failed lifecycle containment")?;
+    let survivors =
+        kill_until_empty(cgroup.as_ref(), Instant::now() + DESCENDANT_KILL_TIMEOUT)
+            .context("failed lifecycle containment")?;
+    runtime.note_foreign(&survivors);
     if let Ok(mut state) = runtime.workload.lock() {
         state.running = false;
     }
@@ -543,6 +556,36 @@ fn finalize_session(runtime: &WorkerRuntime, state: &mut LoopState) {
             .join("retained-stops")
             .join(runtime.id.to_string())
             .exists();
+    // A foreign descendant (another user's adopted stray) makes this
+    // session's closing story incomplete everywhere the record alone could
+    // tell it -- the record says "exited clean, containment proven empty",
+    // and both claims are true of the domain this worker could act on, but
+    // the processes that survived were never in that domain. The fact moves
+    // into the ack-gated warning sidecar, the same durability the OOM
+    // verdict uses, precisely because the normal path here REMOVES the
+    // record and would erase it. Best-effort: a failed warning write must
+    // not stop a teardown that already did everything it could.
+    let survivors = runtime.foreign_survivors();
+    if !survivors.is_empty() {
+        match runtime.record() {
+            Ok(record) => {
+                if let Err(error) = crate::warnings::record_foreign_processes_warning(
+                    &runtime.paths,
+                    &record,
+                    &survivors,
+                ) {
+                    log_best_effort(&format!(
+                        "aplexer worker: record foreign-process warning for session {}: {error:#}",
+                        runtime.id
+                    ));
+                }
+            }
+            Err(error) => log_best_effort(&format!(
+                "aplexer worker: record foreign-process warning for session {}: {error:#}",
+                runtime.id
+            )),
+        }
+    }
     let will_remove = state.fatal.is_none() && state.containment_empty && !oom && !keep_exited;
     if will_remove {
         runtime.output.finish_killed(exit.clone());

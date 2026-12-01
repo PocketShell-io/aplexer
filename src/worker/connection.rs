@@ -179,8 +179,27 @@ fn dispatch_operation(
             // immediately snapshots sees a dying session, never the
             // pre-kill phase (issue #18). A failed kill never reaches
             // that path -- the record stays as evidence for the
-            // client-side recovery paths.
-            Ok(()) => write_json(&mut stream, &Response::ok(id, json!({"signalled":true})))?,
+            // client-side recovery paths. `survivors` lists the foreign
+            // processes the kernel refused signals for (empty for the
+            // ordinary session); an old client's serde ignores the field.
+            Ok(teardown) => write_json(
+                &mut stream,
+                &Response::ok(
+                    id,
+                    json!({
+                        "signalled": true,
+                        "survivors": teardown
+                            .survivors
+                            .iter()
+                            .map(|survivor| json!({
+                                "pid": survivor.pid,
+                                "uid": survivor.uid,
+                                "command": survivor.command,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }),
+                ),
+            )?,
             Err(e) => write_json(&mut stream, &Response::error(id, format!("{e:#}")))?,
         },
         Operation::Rename { workspace, tag } => match runtime.rename(workspace, tag) {

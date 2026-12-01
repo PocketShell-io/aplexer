@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::paths::{canonical_workspace, ensure_private_dir, Paths};
 use crate::persist::{atomic_write_json, FileLock};
+use crate::process::ForeignProcess;
 use crate::record::{observed_state, ExitInfo};
 use crate::registry::read_record;
 use crate::util::now_ms;
@@ -52,6 +53,12 @@ pub enum WarningKind {
     /// (`observed_state` == `broken`), or recorded a fatal error
     /// (`Phase::Failed`).
     Crash,
+    /// The session closed around other-user processes it could not signal
+    /// (see `ForeignProcess`): the workload is gone, the session record is
+    /// gone, and these processes are still running. Not a crash -- nothing
+    /// failed -- but the same class of fact the normal cleanup verbs would
+    /// otherwise erase.
+    ForeignProcesses,
 }
 
 impl WarningKind {
@@ -59,6 +66,7 @@ impl WarningKind {
         match self {
             WarningKind::Oom => "oom",
             WarningKind::Crash => "crash",
+            WarningKind::ForeignProcesses => "foreign_processes",
         }
     }
 }
@@ -780,6 +788,56 @@ fn record_startup_warning(
     };
     atomic_write_json(&path, &warning)
         .with_context(|| format!("write startup warning for session {id}"))?;
+    Ok(true)
+}
+
+/// The one-sentence survivors report: what is still running, named well
+/// enough to kill by hand.
+fn foreign_processes_detail(survivors: &[ForeignProcess]) -> String {
+    format!(
+        "{} process(es) owned by another user were still running when the session was closed and could not be signalled: {}",
+        survivors.len(),
+        survivors
+            .iter()
+            .map(|survivor| survivor.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Materialize the survivors warning for a session closed with foreign
+/// processes still running in its containment tree. Write-if-absent like
+/// every warning path: re-killing a session that carries the same adopted
+/// stray must not re-date the report, and an acknowledged one must not come
+/// back (the `acked/` tombstone governs, exactly as for crashes). The
+/// worker's finalization calls this best-effort on the remove path, where
+/// the record -- the only other place the fact could live -- is about to
+/// disappear.
+pub fn record_foreign_processes_warning(
+    paths: &Paths,
+    record: &SessionRecord,
+    survivors: &[ForeignProcess],
+) -> Result<bool> {
+    if survivors.is_empty() {
+        return Ok(false);
+    }
+    let path = warning_path(paths, record.id);
+    if path.exists() || acked_path(paths, record.id).exists() {
+        return Ok(false);
+    }
+    ensure_private_dir(&paths.warnings_dir())?;
+    let warning = SessionWarning {
+        schema_version: WARNINGS_SCHEMA_VERSION,
+        session: record.id,
+        workspace: record.workspace.clone(),
+        tag: record.tag.clone(),
+        engine: record.engine.clone(),
+        kind: WarningKind::ForeignProcesses,
+        detail: foreign_processes_detail(survivors),
+        created_at_ms: now_ms(),
+    };
+    atomic_write_json(&path, &warning)
+        .with_context(|| format!("write foreign-process warning for session {}", record.id))?;
     Ok(true)
 }
 

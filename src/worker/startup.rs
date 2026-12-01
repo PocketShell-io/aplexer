@@ -164,8 +164,27 @@ impl StartupGuard {
             // descendants; there is no process-tree walk to do here.
             #[cfg(unix)]
             {
-                if let Err(error) = signal_descendants(std::process::id(), libc::SIGKILL) {
-                    cleanup_failures.push(format!("kill startup descendants: {error:#}"));
+                match signal_descendants(std::process::id(), libc::SIGKILL) {
+                    Ok(teardown) if !teardown.survivors.is_empty() => {
+                        // A survivor is not a cleanup failure -- the domain
+                        // this rollback could act on IS empty, and recording
+                        // one as a failure would mark the containment
+                        // unproven and wedge the record the old way. It is
+                        // still a fact the operator needs, so it goes to
+                        // stderr and stays out of `cleanup_failures`.
+                        eprintln!(
+                            "a: startup rollback left {} process(es) owned by another user alive and unsignalled: {}",
+                            teardown.survivors.len(),
+                            teardown
+                                .survivors
+                                .iter()
+                                .map(|survivor| survivor.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => cleanup_failures.push(format!("kill startup descendants: {error:#}")),
                 }
             }
         }
@@ -200,9 +219,21 @@ impl StartupGuard {
 
         // Once the tracked leader has been waited, every remaining process
         // is an adopted child and may safely be reaped while the domain is
-        // killed again until it is observed empty.
-        if let Err(error) = kill_until_empty(self.cgroup.as_ref(), deadline) {
-            cleanup_failures.push(format!("prove startup containment empty: {error:#}"));
+        // killed again until it is observed empty. A survivor comes back in
+        // the answer -- reported on stderr, kept out of `cleanup_failures`
+        // for the same reason the pass above keeps it there.
+        match kill_until_empty(self.cgroup.as_ref(), deadline) {
+            Ok(survivors) if !survivors.is_empty() => eprintln!(
+                "a: startup rollback left {} process(es) owned by another user alive and unsignalled: {}",
+                survivors.len(),
+                survivors
+                    .iter()
+                    .map(|survivor| survivor.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Ok(_) => {}
+            Err(error) => cleanup_failures.push(format!("prove startup containment empty: {error:#}")),
         }
         if self.cgroup_setup_started && self.cgroup.is_none() {
             cleanup_failures.push(
@@ -599,6 +630,7 @@ pub(super) fn bring_up(
             active_connections: Arc::new(AtomicUsize::new(0)),
             last_activity_ms: AtomicU64::new(0),
             awaiting_initial_prompt: AtomicBool::new(awaiting_initial_prompt),
+            foreign_survivors: Mutex::new(Vec::new()),
         });
         runtime.start_deadline_watchdog()?;
         start_worker_threads(

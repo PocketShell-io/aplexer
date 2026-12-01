@@ -275,6 +275,12 @@ pub(super) struct WorkerRuntime {
     /// empty prompt (or is waiting for it after `SessionStart`), so the first
     /// ready empty prompt frame promotes `reported_state` to `"idle"`.
     pub(super) awaiting_initial_prompt: AtomicBool,
+    /// Live descendants the kernel refuses signals for, merged from every
+    /// census and teardown pass this worker ran (kill RPC thread, graceful
+    /// signal, lifecycle polls). The kill response reports its own pass's
+    /// survivors; finalization reports this union, so a survivor discovered
+    /// by either side makes it into the session's closing report.
+    pub(super) foreign_survivors: Mutex<Vec<crate::process::ForeignProcess>>,
 }
 
 impl WorkerRuntime {
@@ -576,7 +582,8 @@ impl WorkerRuntime {
                 // `kill_descendants`/`signal_descendants` are the job agent's
                 // Windows implementations in worker/procs.rs (job object tree kill).
                 WindowsSignal::KillTree => {
-                    kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)
+                    kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)?;
+                    Ok(())
                 }
             }
         }
@@ -624,7 +631,39 @@ impl WorkerRuntime {
         Ok(())
     }
 
-    pub(super) fn kill(&self, signal: i32, grace_ms: u64) -> Result<()> {
+    /// Merge one pass's survivors into the worker's running list (dedup by
+    /// pid). The kill response reports its own pass; finalization reports
+    /// this union -- a survivor either side observed is not lost to the
+    /// other.
+    pub(super) fn note_foreign(&self, survivors: &[crate::process::ForeignProcess]) {
+        if survivors.is_empty() {
+            return;
+        }
+        if let Ok(mut known) = self.foreign_survivors.lock() {
+            for survivor in survivors {
+                if !known.iter().any(|recorded| recorded.pid == survivor.pid) {
+                    known.push(survivor.clone());
+                }
+            }
+        }
+    }
+
+    /// Every foreign descendant this worker ever observed in its tree, for
+    /// the session's closing report. Empty on the ordinary contained
+    /// session.
+    pub(super) fn foreign_survivors(&self) -> Vec<crate::process::ForeignProcess> {
+        lock(&self.foreign_survivors)
+            .map(|known| known.clone())
+            .unwrap_or_default()
+    }
+
+    /// The accepted kill: teardown runs to completion over everything this
+    /// worker can signal, survivors are recorded for the closing report, and
+    /// the response carries the same list the CLI surfaces. An error here
+    /// means the teardown itself failed (procfs, a cgroup write) -- never
+    /// "a process I could not signal", which is not an error but the
+    /// reported outcome (see `DescendantTeardown`).
+    pub(super) fn kill(&self, signal: i32, grace_ms: u64) -> Result<DescendantTeardown> {
         let grace = kill_grace_duration(grace_ms)?;
         let _serialized = lock(&self.kill_gate)?;
         if !self.workload_populated()? {
@@ -633,7 +672,7 @@ impl WorkerRuntime {
             // handler writes `Exiting`, issue #18). Writing again here would
             // race that finalization's record removal and could resurrect a
             // removed state dir (atomic_write_json recreates parents).
-            return Ok(());
+            return Ok(DescendantTeardown::default());
         }
         // The kill is accepted and teardown is about to start: persist the
         // transition BEFORE signalling (issue #18). Until now the durable
@@ -667,10 +706,14 @@ impl WorkerRuntime {
         if signal == WIRE_SIGKILL {
             if let Some(cg) = &cgroup {
                 cg.kill_all_until(cleanup_deadline)?;
-                return Ok(());
+                // The kernel-side kill reaches every member of the cgroup;
+                // there is no per-process verdict to report, and nothing
+                // survives it.
+                return Ok(DescendantTeardown::default());
             }
-            kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)?;
-            return Ok(());
+            let teardown = kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)?;
+            self.note_foreign(&teardown.survivors);
+            return Ok(teardown);
         }
         #[cfg(windows)]
         {
@@ -678,13 +721,18 @@ impl WorkerRuntime {
             // tears the job down if the workload outlives the grace window.
             windows_signal_action(signal)?;
         }
+        let mut teardown = DescendantTeardown::default();
         if let Some(cg) = &cgroup {
             cg.signal_all_until(signal, cleanup_deadline)?;
         } else {
-            signal_descendants(std::process::id(), signal)?;
+            teardown.absorb(signal_descendants(std::process::id(), signal)?);
+            self.note_foreign(&teardown.survivors);
         }
         #[cfg(not(any(target_os = "linux", windows)))]
-        signal_descendants(std::process::id(), signal)?;
+        {
+            teardown.absorb(signal_descendants(std::process::id(), signal)?);
+            self.note_foreign(&teardown.survivors);
+        }
         // Poll instead of sleeping the whole grace period: once the workload
         // is gone there is nothing to escalate to SIGKILL, and the response
         // to this request should not be delayed (the worker exits shortly
@@ -698,11 +746,12 @@ impl WorkerRuntime {
         if self.workload_populated()? {
             if let Some(cg) = &cgroup {
                 cg.kill_all_until(cleanup_deadline)?;
-                return Ok(());
+                return Ok(teardown);
             }
-            kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)?;
+            teardown.absorb(kill_descendants(std::process::id(), DESCENDANT_KILL_TIMEOUT)?);
+            self.note_foreign(&teardown.survivors);
         }
-        Ok(())
+        Ok(teardown)
     }
 
     /// `workload_populated` for a poll loop: a process group that still
@@ -740,7 +789,14 @@ impl WorkerRuntime {
         if let Some(cgroup) = lock(&self.cgroup)?.as_ref() {
             return cgroup.populated();
         }
-        Ok(!descendant_pids(std::process::id())?.is_empty())
+        // The census, not the raw walk: a foreign process keeps the raw tree
+        // non-empty forever, and believing it made finished sessions
+        // un-finalizable -- the loop never observed the domain empty, so no
+        // record could be removed and every later `a kill` failed
+        // (2026-11-30, gha-minutes: gha-runner's dirmngr/gpg-agent adopted
+        // into a session tree). The domain this worker can act on is the
+        // signalable one; the rest is reported, never awaited.
+        Ok(!census_descendants(std::process::id())?.ours.is_empty())
     }
     /// Rename this session within its workspace (or into a new one).
     ///
@@ -1750,6 +1806,7 @@ pub(in crate::worker) mod tests {
             active_connections: Arc::new(AtomicUsize::new(0)),
             last_activity_ms: AtomicU64::new(0),
             awaiting_initial_prompt: AtomicBool::new(false),
+            foreign_survivors: Mutex::new(Vec::new()),
         }
     }
 

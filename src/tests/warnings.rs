@@ -849,3 +849,75 @@ fn live_unit_teardown_lookup_handles_missing_unit_gracefully() {
     };
     assert_eq!(crate::systemd_unit_teardown_ms(&missing), None);
 }
+
+/// A session closed around other-user processes warns `foreign_processes`
+/// with every survivor named, and the write is write-if-absent: a re-kill
+/// that finds the same stray must not re-date the report.
+#[test]
+fn foreign_processes_warning_names_the_survivors_and_sticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let record = registry_fixture(&paths, PathBuf::from("/tmp/aplexer-survivors"), "leaky");
+
+    let survivors = vec![
+        crate::process::ForeignProcess {
+            pid: 370878,
+            uid: Some(1001),
+            command: Some("dirmngr --homedir /home/gha-runner/.gnupg --daemon".into()),
+        },
+        crate::process::ForeignProcess {
+            pid: 370923,
+            uid: None,
+            command: None,
+        },
+    ];
+    assert!(crate::warnings::record_foreign_processes_warning(&paths, &record, &survivors).unwrap());
+
+    let warning = load_warning_for(&paths, record.id).expect("warning written");
+    assert_eq!(warning.kind, WarningKind::ForeignProcesses);
+    assert_eq!(warning.kind.as_str(), "foreign_processes");
+    assert!(warning.detail.contains("2 process(es)"), "{}", warning.detail);
+    assert!(
+        warning
+            .detail
+            .contains("pid 370878 (uid 1001, dirmngr --homedir /home/gha-runner/.gnupg --daemon)"),
+        "{}",
+        warning.detail
+    );
+    assert!(warning.detail.contains("pid 370923"), "{}", warning.detail);
+
+    // Write-if-absent: the second call reports "nothing created" and the
+    // original file stands.
+    let first = std::fs::read_to_string(paths.warnings_dir().join(format!("{}.json", record.id)))
+        .unwrap();
+    assert!(!crate::warnings::record_foreign_processes_warning(
+        &paths, &record, &survivors
+    )
+    .unwrap());
+    let second = std::fs::read_to_string(paths.warnings_dir().join(format!("{}.json", record.id)))
+        .unwrap();
+    assert_eq!(first, second);
+
+    // An acknowledged warning never comes back.
+    acknowledge_warnings(&paths, &[record.id]).unwrap();
+    assert!(!crate::warnings::record_foreign_processes_warning(
+        &paths, &record, &survivors
+    )
+    .unwrap());
+    assert!(load_warning_for(&paths, record.id).is_none());
+}
+
+/// No survivors, no warning: the ordinary kill writes nothing.
+#[test]
+fn no_foreign_processes_no_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let record = registry_fixture(&paths, PathBuf::from("/tmp/aplexer-clean"), "clean");
+    assert!(!crate::warnings::record_foreign_processes_warning(
+        &paths,
+        &record,
+        &[],
+    )
+    .unwrap());
+    assert!(load_warning_for(&paths, record.id).is_none());
+}

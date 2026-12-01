@@ -13,6 +13,8 @@
 //! subtree.
 
 use anyhow::{bail, Result};
+#[cfg(unix)]
+use std::io;
 use std::time::{Duration, Instant};
 
 /// A wall-clock budget shared by every step of a tree walk or teardown, so
@@ -51,12 +53,88 @@ fn check(deadline: Option<Deadline>, operation: &str) -> Result<()> {
     deadline.map_or(Ok(()), |deadline| deadline.check(operation))
 }
 
+/// Whether a live descendant is inside this process's containment power:
+/// the kernel's own `kill(pid, 0)` verdict. `Ours` means a signal can reach
+/// it. `Foreign` means the process exists and belongs to another user -- the
+/// sudo/setuid exec a workload ran that daemonized and was adopted by the
+/// subreaper worker once its parent died (2026-11-30, gha-minutes:
+/// `gha-runner`'s dirmngr and gpg-agent sat in a finished session's tree and
+/// every `a kill` answered "signal process: Operation not permitted"). EPERM
+/// is a verdict, not a failure: no retry, and no grace period, ever changes
+/// it, so a foreign process is OUTSIDE the containment domain rather than an
+/// unproven part of it.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signalability {
+    Ours,
+    Foreign,
+}
+
+/// One containment sweep's answer: the live descendants it found, split by
+/// [`Signalability`]. Which pids end up in which class is the walk mode's
+/// business ([`CensusMode`]); consumers treat `ours` as the domain teardown
+/// can act on and `foreign` as the survivors it must report. In
+/// [`CensusMode::All`] everything lands in `ours` and `foreign` stays empty
+/// -- the unclassified walk's shape.
+#[derive(Debug, Default)]
+pub(crate) struct DescendantCensus {
+    pub(crate) ours: Vec<u32>,
+    /// Constructed empty on Windows (see `windows_impl::census_descendants`);
+    /// only the unix walks produce survivors.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) foreign: Vec<u32>,
+}
+
+impl DescendantCensus {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn len(&self) -> usize {
+        self.ours.len() + self.foreign.len()
+    }
+}
+
+/// Whether the walk classifies what it finds, or counts everything. Unix
+/// only: Windows' Job Object boundary has no per-process uid verdict to ask
+/// for (see `windows_impl::census_descendants`).
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CensusMode {
+    /// Every live descendant is counted and walked, ownership ignored: the
+    /// startup containment sweep's mode, which must SEE -- and loudly refuse
+    /// -- what it cannot stop, never quietly exclude it.
+    All,
+    /// `kill(pid, 0)` splits the tree. A `Foreign` process is recorded but
+    /// not walked into: its own `/proc/<pid>/task` would refuse the children
+    /// read with EPERM anyway, and no process beneath it carries a signal
+    /// permission its parent lacks. This is the teardown and
+    /// populated-domain mode.
+    Signalable,
+}
+
+/// The kernel's permission verdict for `kill(pid, 0)`, through which
+/// [`CensusMode::Signalable`] walks split the tree. `ESRCH` after the walk's
+/// zombie filter is the ordinary vanish race and comes back as the error the
+/// walk already knows how to skip; every other failure is a failure.
+#[cfg(unix)]
+fn classify_signalability(pid: u32) -> io::Result<Signalability> {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return Ok(Signalability::Ours);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EPERM) => Ok(Signalability::Foreign),
+        _ => Err(error),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{check, Deadline};
+    use super::{
+        check, classify_signalability, CensusMode, Deadline, DescendantCensus, Signalability,
+    };
     use anyhow::{bail, Context, Result};
     use std::collections::{HashSet, VecDeque};
     use std::fs::{self, File};
@@ -173,8 +251,15 @@ mod linux {
     /// Skipping a zombie hides no subtree: a process's children are reparented
     /// to the nearest subreaper at the moment it exits, so by the time it is a
     /// zombie it has none left to walk.
+    /// The unclassified walk: every live descendant in one list. The
+    /// containment consumers read [`census_descendants`] now -- the domain
+    /// is the signalable one -- and the startup sweep needs the bounded
+    /// [`descendant_pids_until`]; this unbounded form is kept for API
+    /// symmetry with the other platforms, whose `procs` still reach it.
+    #[allow(dead_code)]
     pub(crate) fn descendant_pids(root: u32) -> Result<Vec<u32>> {
-        walk_descendants(root, None, None)
+        walk_descendants(root, None, None, CensusMode::All, classify_signalability)
+            .map(census_pids)
     }
 
     /// `descendant_pids` for a bounded teardown: checks `deadline` before every
@@ -186,17 +271,49 @@ mod linux {
         deadline: Deadline,
         max_descendants: usize,
     ) -> Result<Vec<u32>> {
-        walk_descendants(root, Some(deadline), Some(max_descendants))
+        walk_descendants(
+            root,
+            Some(deadline),
+            Some(max_descendants),
+            CensusMode::All,
+            classify_signalability,
+        )
+        .map(census_pids)
+    }
+
+    /// The containment census: every live descendant of [root] split by
+    /// signalability (see [`CensusMode::Signalable`]). Teardown walks this to
+    /// know what to signal; `workload_populated` walks it to know whether
+    /// anything it can affect remains. `deadline`/`max_descendants` bound the
+    /// sweep exactly as the unsplit walk's do.
+    pub(crate) fn census_descendants(
+        root: u32,
+        deadline: Option<Deadline>,
+        max_descendants: Option<usize>,
+    ) -> Result<DescendantCensus> {
+        walk_descendants(
+            root,
+            deadline,
+            max_descendants,
+            CensusMode::Signalable,
+            classify_signalability,
+        )
+    }
+
+    fn census_pids(census: DescendantCensus) -> Vec<u32> {
+        census.ours.into_iter().chain(census.foreign).collect()
     }
 
     fn walk_descendants(
         root: u32,
         deadline: Option<Deadline>,
         max_descendants: Option<usize>,
-    ) -> Result<Vec<u32>> {
+        mode: CensusMode,
+        probe: impl Fn(u32) -> io::Result<Signalability> + Copy,
+    ) -> Result<DescendantCensus> {
         let mut pending = VecDeque::from([root]);
         let mut seen = HashSet::from([root]);
-        let mut descendants = Vec::new();
+        let mut census = DescendantCensus::default();
         while let Some(parent) = pending.pop_front() {
             check(deadline, "scanning process tree")?;
             for child in read_direct_children(Path::new(DEFAULT_PROC_ROOT), parent, deadline)? {
@@ -206,17 +323,47 @@ mod linux {
                 {
                     continue;
                 }
-                if max_descendants.is_some_and(|max| descendants.len() >= max) {
+                let walk_into = match mode {
+                    CensusMode::All => {
+                        census.ours.push(child);
+                        true
+                    }
+                    CensusMode::Signalable => match probe(child) {
+                        Ok(Signalability::Ours) => {
+                            census.ours.push(child);
+                            true
+                        }
+                        Ok(Signalability::Foreign) => {
+                            census.foreign.push(child);
+                            // Not walked into: this process's own children
+                            // file would fail the read with EPERM, and no
+                            // process beneath it can be signalled by us
+                            // either way. Its live existence is recorded --
+                            // that is what keeps the report honest -- but it
+                            // never again reaches `pending`.
+                            false
+                        }
+                        // Gone between the children read and the probe: the
+                        // same vanish race the zombie filter exists for.
+                        Err(error) if vanished(&error) => false,
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("classify descendant {child}"))
+                        }
+                    },
+                };
+                if max_descendants.is_some_and(|max| census.len() >= max) {
                     bail!(
                         "process tree exceeds safe descendant limit of {}",
                         max_descendants.unwrap_or(0)
                     );
                 }
-                descendants.push(child);
-                pending.push_back(child);
+                if walk_into {
+                    pending.push_back(child);
+                }
             }
         }
-        Ok(descendants)
+        Ok(census)
     }
 
     /// A pidfd pinned to one process identity: the start time read before the
@@ -309,7 +456,8 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::time::Duration;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
 
         #[test]
         fn a_handle_pins_and_probes_the_current_process() {
@@ -357,6 +505,129 @@ mod linux {
                 .context("read /proc/1/stat");
             assert!(!process_gone(&denied));
         }
+
+        fn spawn_sleeper() -> std::process::Child {
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn /bin/sleep")
+        }
+
+        /// Wait (bounded) until [pid] lists [expected] among its children:
+        /// a fresh fork is visible in the parent's `children` file before
+        /// the child execs, so a spin here is ordering, not flakiness.
+        fn wait_for_children(pid: u32, expected: usize) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let found = read_direct_children(Path::new(DEFAULT_PROC_ROOT), pid, None)
+                    .expect("read children of the test process")
+                    .len();
+                if found >= expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "children of {pid} never reached {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The real kernel verdict for this process's own live children is
+        /// `Ours`, and the census's `foreign` class stays empty: the split
+        /// never invents exclusions for processes the kernel permits
+        /// signals to.
+        #[test]
+        fn census_classifies_live_children_of_this_process() {
+            let mut first = spawn_sleeper();
+            let mut second = spawn_sleeper();
+            wait_for_children(std::process::id(), 2);
+            let census =
+                census_descendants(std::process::id(), None, None).expect("census of real tree");
+            assert!(census.ours.contains(&first.id()), "ours: {:?}", census.ours);
+            assert!(census.ours.contains(&second.id()), "ours: {:?}", census.ours);
+            assert!(
+                census.foreign.is_empty(),
+                "nothing foreign in a single-user tree: {:?}",
+                census.foreign
+            );
+            first.kill().expect("kill first sleeper");
+            second.kill().expect("kill second sleeper");
+            first.wait().expect("reap first");
+            second.wait().expect("reap second");
+        }
+
+        /// The 2026-11-30 wedge's shape, with the foreign verdict injected:
+        /// a real two-level tree whose middle process the probe answers
+        /// `EPERM` for lands in `foreign`, is not walked into -- the
+        /// grandchild a real walk would have surfaced never appears in
+        /// either class -- and the rest of the tree classifies normally.
+        #[test]
+        fn a_foreign_verdict_excludes_a_subtree_from_the_census() {
+            // Two-level: `sh` forks its own `sleep`, so walking INTO the
+            // middle process would surface that grandchild.
+            let mut middle = Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 30 & wait")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn two-level tree");
+            let middle_pid = middle.id();
+            wait_for_children(std::process::id(), 1);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let grandchildren = loop {
+                let found =
+                    read_direct_children(Path::new(DEFAULT_PROC_ROOT), middle_pid, None)
+                        .expect("read children of the middle process");
+                if !found.is_empty() {
+                    break found;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the middle process never forked its sleeper"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert!(!grandchildren.is_empty());
+
+            let foreign = |pid: u32| {
+                if pid == middle_pid {
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                } else {
+                    classify_signalability(pid)
+                }
+            };
+            let census = walk_descendants(
+                std::process::id(),
+                None,
+                None,
+                CensusMode::Signalable,
+                foreign,
+            )
+            .expect("census with injected foreign verdict");
+            assert!(census.foreign.contains(&middle_pid));
+            assert!(!census.ours.contains(&middle_pid));
+            for grandchild in &grandchildren {
+                assert!(
+                    !census.ours.contains(grandchild),
+                    "grandchild {grandchild} of a foreign verdict must not be walked into"
+                );
+                assert!(!census.foreign.contains(grandchild));
+            }
+
+            // Cleanup: the middle process and its forked sleeper, which is
+            // NOT this process's child and would otherwise linger 30s.
+            unsafe { libc::kill(middle_pid as libc::pid_t, libc::SIGKILL) };
+            for grandchild in &grandchildren {
+                unsafe { libc::kill(*grandchild as libc::pid_t, libc::SIGKILL) };
+            }
+            middle.wait().expect("reap middle");
+        }
     }
 }
 
@@ -369,7 +640,7 @@ pub(crate) use windows_impl::*;
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{check, Deadline};
+    use super::{check, Deadline, DescendantCensus};
     use crate::sys::windows::job::{self, PinnedProcess};
     use crate::sys::windows::signal::Signal;
     use anyhow::{bail, Context, Result};
@@ -396,6 +667,24 @@ mod windows_impl {
         max_descendants: usize,
     ) -> Result<Vec<u32>> {
         walk_descendants(root, Some(deadline), Some(max_descendants))
+    }
+
+    /// The containment census's Windows shape: everything unclassified. The
+    /// Job Object is the containment boundary here, and `TerminateJobObject`
+    /// reaches members no uid check would allow a per-process signal to --
+    /// the Linux/macOS foreign-process split has no Windows failure mode to
+    /// answer. Every pid lands in `ours`; `foreign` stays empty, and the
+    /// teardown never reports survivors.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn census_descendants(
+        root: u32,
+        deadline: Option<Deadline>,
+        max_descendants: Option<usize>,
+    ) -> Result<DescendantCensus> {
+        Ok(DescendantCensus {
+            ours: walk_descendants(root, deadline, max_descendants)?,
+            foreign: Vec::new(),
+        })
     }
 
     fn walk_descendants(
@@ -565,7 +854,9 @@ pub(crate) use macos_impl::*;
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use super::{check, Deadline};
+    use super::{
+        check, classify_signalability, CensusMode, Deadline, DescendantCensus, Signalability,
+    };
     use crate::sys::macos;
     use anyhow::{bail, Context, Result};
     use std::collections::{HashSet, VecDeque};
@@ -594,8 +885,12 @@ mod macos_impl {
     /// on Linux (see `linux::walk_descendants`): an unreaped descendant
     /// reads as signalable but cannot run code, so counting it would pin
     /// `workload_populated` true forever.
+    /// The unclassified walk, for API symmetry with the linux twin; the
+    /// containment consumers read [`census_descendants`].
+    #[allow(dead_code)]
     pub(crate) fn descendant_pids(root: u32) -> Result<Vec<u32>> {
-        walk_descendants(root, None, None)
+        walk_descendants(root, None, None, CensusMode::All, classify_signalability)
+            .map(census_pids)
     }
 
     /// `descendant_pids` for a bounded teardown: checks `deadline` before
@@ -605,14 +900,46 @@ mod macos_impl {
         deadline: Deadline,
         max_descendants: usize,
     ) -> Result<Vec<u32>> {
-        walk_descendants(root, Some(deadline), Some(max_descendants))
+        walk_descendants(
+            root,
+            Some(deadline),
+            Some(max_descendants),
+            CensusMode::All,
+            classify_signalability,
+        )
+        .map(census_pids)
+    }
+
+    /// The containment census: the macOS twin of `linux::census_descendants`.
+    /// The snapshot's parent links are world-readable here, so a foreign
+    /// process's subtree is *visible* -- and still not walked into, for the
+    /// same reason as on Linux: nothing beneath a process the kernel refuses
+    /// signals for can be signalled by us either way.
+    pub(crate) fn census_descendants(
+        root: u32,
+        deadline: Option<Deadline>,
+        max_descendants: Option<usize>,
+    ) -> Result<DescendantCensus> {
+        walk_descendants(
+            root,
+            deadline,
+            max_descendants,
+            CensusMode::Signalable,
+            classify_signalability,
+        )
+    }
+
+    fn census_pids(census: DescendantCensus) -> Vec<u32> {
+        census.ours.into_iter().chain(census.foreign).collect()
     }
 
     fn walk_descendants(
         root: u32,
         deadline: Option<Deadline>,
         max_descendants: Option<usize>,
-    ) -> Result<Vec<u32>> {
+        mode: CensusMode,
+        probe: impl Fn(u32) -> io::Result<Signalability> + Copy,
+    ) -> Result<DescendantCensus> {
         check(deadline, "scanning process tree")?;
         // One machine-wide snapshot, then a pure in-memory walk: cheaper
         // than one `proc_listchildpids` syscall per process, and stable
@@ -630,7 +957,7 @@ mod macos_impl {
         }
         let mut pending = VecDeque::from([root]);
         let mut seen = HashSet::from([root]);
-        let mut descendants = Vec::new();
+        let mut census = DescendantCensus::default();
         while let Some(parent) = pending.pop_front() {
             check(deadline, "scanning process tree")?;
             if let Some(children) = children_of.get(&parent) {
@@ -640,18 +967,40 @@ mod macos_impl {
                     {
                         continue;
                     }
-                    if max_descendants.is_some_and(|max| descendants.len() >= max) {
+                    let walk_into = match mode {
+                        CensusMode::All => {
+                            census.ours.push(*child);
+                            true
+                        }
+                        CensusMode::Signalable => match probe(*child) {
+                            Ok(Signalability::Ours) => {
+                                census.ours.push(*child);
+                                true
+                            }
+                            Ok(Signalability::Foreign) => {
+                                census.foreign.push(*child);
+                                false
+                            }
+                            Err(error) if vanished(&error) => false,
+                            Err(error) => {
+                                return Err(error)
+                                    .with_context(|| format!("classify descendant {child}"))
+                            }
+                        },
+                    };
+                    if max_descendants.is_some_and(|max| census.len() >= max) {
                         bail!(
                             "process tree exceeds safe descendant limit of {}",
                             max_descendants.unwrap_or(0)
                         );
                     }
-                    descendants.push(*child);
-                    pending.push_back(*child);
+                    if walk_into {
+                        pending.push_back(*child);
+                    }
                 }
             }
         }
-        Ok(descendants)
+        Ok(census)
     }
 
     /// A process handle pinned to one identity: the libproc start time read

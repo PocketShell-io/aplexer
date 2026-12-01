@@ -336,6 +336,7 @@ pub(crate) fn print_warning_banner(warnings: &[aplexer::warnings::SessionWarning
         let (kind_color, kind_label) = match warning.kind {
             aplexer::warnings::WarningKind::Oom => (ANSI_YELLOW, "oom"),
             aplexer::warnings::WarningKind::Crash => (ANSI_RED, "crashed"),
+            aplexer::warnings::WarningKind::ForeignProcesses => (ANSI_YELLOW, "foreign"),
         };
         println!(
             "  {} {} {} — {} · {}",

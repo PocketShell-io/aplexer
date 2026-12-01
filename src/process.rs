@@ -7,6 +7,7 @@
 use anyhow::{anyhow, Context};
 use anyhow::{bail, Result};
 use std::env;
+use std::fmt;
 #[cfg(unix)]
 use std::ffi::CString;
 #[cfg(unix)]
@@ -207,6 +208,91 @@ pub fn process_alive(pid: u32) -> bool {
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     let signalable = rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     signalable && !process_is_zombie(pid)
+}
+
+/// A live descendant the kernel refuses signals for: another user's process
+/// (the sudo/setuid exec a workload ran, daemonized, adopted by the
+/// subreaper worker when its parent died). It was never containable -- the
+/// EPERM proves no signal can ever reach it from this process -- so a
+/// session carrying one is closed around it, and this struct is what the
+/// report says about what survived.
+#[derive(Debug, Clone)]
+pub struct ForeignProcess {
+    pub pid: u32,
+    /// Real uid, where the platform exposes it world-readably
+    /// (`/proc/<pid>/status` on Linux).
+    pub uid: Option<u32>,
+    /// The command line's first argument, truncated for a one-line report.
+    pub command: Option<String>,
+}
+
+impl ForeignProcess {
+    /// Capture what is world-readable about `pid` at this instant. Nothing
+    /// here can fail the caller: an unreadable detail stays `None`, and the
+    /// pid alone still names the survivor.
+    pub fn capture(pid: u32) -> Self {
+        let (uid, command) = foreign_process_details(pid);
+        Self { pid, uid, command }
+    }
+}
+
+impl fmt::Display for ForeignProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.uid, &self.command) {
+            (Some(uid), Some(command)) => write!(f, "pid {} (uid {}, {})", self.pid, uid, command),
+            (Some(uid), None) => write!(f, "pid {} (uid {})", self.pid, uid),
+            (None, Some(command)) => write!(f, "pid {} ({})", self.pid, command),
+            (None, None) => write!(f, "pid {}", self.pid),
+        }
+    }
+}
+
+/// Longest command prefix a survivor report carries. Enough to recognize
+/// `dirmngr --homedir ...`; a report line is not a `ps` dump.
+#[cfg(target_os = "linux")]
+const FOREIGN_COMMAND_MAX_CHARS: usize = 120;
+
+#[cfg(target_os = "linux")]
+fn foreign_process_details(pid: u32) -> (Option<u32>, Option<String>) {
+    let uid = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+        });
+    let command = fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .and_then(|bytes| {
+            let first = bytes.split(|b| *b == 0).next()?;
+            let text = String::from_utf8_lossy(first).into_owned();
+            Some(
+                text.chars()
+                    .take(FOREIGN_COMMAND_MAX_CHARS)
+                    .collect::<String>(),
+            )
+        });
+    (uid, command)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn foreign_process_details(_pid: u32) -> (Option<u32>, Option<String>) {
+    (None, None)
+}
+
+/// Whether any cause in `error`'s chain is `EPERM`: the teardown verdict
+/// that means "this process exists and is not ours to signal", as opposed
+/// to a transport or procfs failure worth retrying.
+#[cfg(unix)]
+pub fn error_chain_is_eperm(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .is_some_and(|cause| cause.raw_os_error() == Some(libc::EPERM))
 }
 
 /// Whether an `ESRCH` from `kill(pid, 0)` in this process proves the pid is
