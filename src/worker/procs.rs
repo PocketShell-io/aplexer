@@ -137,17 +137,23 @@ pub(super) fn signal_descendants(root: u32, signal: i32) -> Result<DescendantTea
 /// Repeated scans close the fork-vs-scan race: the first pass stops the
 /// parents, and later passes catch children created immediately before the
 /// signal arrived. pidfds make every individual signal immune to pid reuse.
+/// The returned teardown is the WHOLE loop's: `signalled` accumulates across
+/// passes and survivors dedupe, so the report describes the teardown, not
+/// its final (empty) pass.
 #[cfg(unix)]
 pub(super) fn kill_descendants(root: u32, timeout: Duration) -> Result<DescendantTeardown> {
     let deadline = Instant::now() + timeout;
+    let mut whole = DescendantTeardown::default();
     loop {
-        let teardown = signal_descendants(root, libc::SIGKILL)?;
-        if teardown.signalled == 0 {
-            // Converged: nothing signalable was left to reach. Survivors
-            // cannot be looped into dying -- EPERM does not wear off -- so
-            // returning here is what keeps a finished teardown from spinning
-            // to the timeout and surfacing as the wedged-session error.
-            return Ok(teardown);
+        let pass = signal_descendants(root, libc::SIGKILL)?;
+        let converged = pass.signalled == 0;
+        // Converged: nothing signalable was left to reach. Survivors cannot
+        // be looped into dying -- EPERM does not wear off -- so returning
+        // here is what keeps a finished teardown from spinning to the
+        // timeout and surfacing as the wedged-session error.
+        whole.absorb(pass);
+        if converged {
+            return Ok(whole);
         }
         if Instant::now() >= deadline {
             bail!("timed out killing contained workload descendants");

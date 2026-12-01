@@ -597,7 +597,10 @@ mod linux {
 
             let foreign = |pid: u32| {
                 if pid == middle_pid {
-                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                    // The walk's contract, not the raw syscall's: the probe
+                    // ANSWERS `Foreign` for the EPERM verdict; the walk's
+                    // Err arm is for real kernel failures (ESRCH, ...).
+                    Ok(Signalability::Foreign)
                 } else {
                     classify_signalability(pid)
                 }
