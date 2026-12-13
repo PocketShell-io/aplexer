@@ -519,16 +519,68 @@ pub(crate) fn wait_for_scope_cgroup(
     })
 }
 
+/// How long a capped start waits for the user manager to publish the new
+/// scope's ControlGroup (Hub intake d8c8082e): 5s was too tight under burst
+/// starts -- the manager can take longer to process StartTransientUnit while
+/// concurrent `a start`s pile on, and every miss failed the whole start
+/// closed. 30s still fits comfortably inside the 120s startup timeout.
+pub(crate) const SCOPE_APPEAR_TIMEOUT: Duration = Duration::from_secs(30);
+/// One `systemctl show` may wedge past any bound while the manager is busy;
+/// cap each query at 5s and retry with the remaining budget instead of
+/// failing the start on a single stuck helper.
+pub(crate) const SCOPE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Scope polls back off instead of hammering the manager every 20ms (up to
+/// ~250 `systemctl` spawns per start under the old loop -- self-inflicted
+/// load in exactly the burst that is already slow).
+pub(crate) const SCOPE_POLL_INITIAL: Duration = Duration::from_millis(50);
+pub(crate) const SCOPE_POLL_MAX: Duration = Duration::from_secs(1);
+/// Teardown gets the same patience as appearance: a scope that was slow to
+/// publish is slow to query back, and giving up after one 5s query leaves a
+/// possibly-live scope behind with no locator to kill it by.
+pub(crate) const SCOPE_TEARDOWN_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) fn wait_for_scope_cgroup_with(
     id: Uuid,
     unit: &str,
     systemctl: &Path,
     bus_flag: &str,
     timeout: Duration,
+    validate: impl FnMut(&Path) -> Result<Option<PathBuf>>,
+) -> Result<PathBuf> {
+    wait_for_scope_cgroup_with_budget(
+        id,
+        unit,
+        systemctl,
+        bus_flag,
+        timeout,
+        SCOPE_QUERY_TIMEOUT,
+        validate,
+    )
+}
+
+/// [`wait_for_scope_cgroup_with`] with an explicit per-query cap, so tests
+/// can prove the retry without waiting out the production 5s helper bound.
+/// A wedged or failed `systemctl show` never fails the wait on its own: it
+/// costs at most one `query_timeout` and the remaining overall budget buys
+/// the next poll. Only hostile evidence (a malformed, escaping, or
+/// wrong-session ControlGroup, or a failed validation) fails fast -- that
+/// must stay fail-closed, never retried.
+pub(crate) fn wait_for_scope_cgroup_with_budget(
+    id: Uuid,
+    unit: &str,
+    systemctl: &Path,
+    bus_flag: &str,
+    overall_timeout: Duration,
+    query_timeout: Duration,
     mut validate: impl FnMut(&Path) -> Result<Option<PathBuf>>,
 ) -> Result<PathBuf> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + overall_timeout;
+    let mut poll = SCOPE_POLL_INITIAL;
     loop {
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for systemd scope {unit}.scope to appear");
+        }
+        let query_deadline = (Instant::now() + query_timeout).min(deadline);
         let mut command = Command::new(systemctl);
         command.args([
             bus_flag,
@@ -538,27 +590,32 @@ pub(crate) fn wait_for_scope_cgroup_with(
             "ControlGroup",
             "--value",
         ]);
-        let output = command_output_until(&mut command, deadline, "query systemd scope")?;
-        if output.status.success() {
-            let value = std::str::from_utf8(&output.stdout)
-                .context("decode systemd ControlGroup output")?;
-            // systemd may publish the unit before assigning its ControlGroup.
-            // Empty and root are transient "not assigned yet" values; every
-            // other malformed, escaping, or wrong-session value is hostile
-            // evidence and must fail closed rather than being retried.
-            if !matches!(value.trim(), "" | "/") {
-                let path = control_group_locator(id, value)?;
-                if let Some(path) = validate(&path)? {
-                    return Ok(path);
+        match command_output_until(&mut command, query_deadline, "query systemd scope") {
+            Ok(output) => {
+                if output.status.success() {
+                    let value = std::str::from_utf8(&output.stdout)
+                        .context("decode systemd ControlGroup output")?;
+                    // systemd may publish the unit before assigning its ControlGroup.
+                    // Empty and root are transient "not assigned yet" values; every
+                    // other malformed, escaping, or wrong-session value is hostile
+                    // evidence and must fail closed rather than being retried.
+                    if !matches!(value.trim(), "" | "/") {
+                        let path = control_group_locator(id, value)?;
+                        if let Some(path) = validate(&path)? {
+                            return Ok(path);
+                        }
+                    }
                 }
+                // A failed or not-yet-assigned query is transient under a
+                // busy manager: poll again inside the overall budget.
+            }
+            Err(_) => {
+                // A wedged or failed helper costs one query cap, never the
+                // start: the loop-top deadline check either retries or bails.
             }
         }
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for systemd scope {unit}.scope to appear");
-        }
-        thread::sleep(
-            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+        poll = (poll * 2).min(SCOPE_POLL_MAX);
     }
 }
 

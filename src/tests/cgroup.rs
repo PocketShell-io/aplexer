@@ -201,6 +201,83 @@ fn scope_wait_retries_empty_control_group_then_accepts_valid_path() {
     assert!(systemctl.with_extension("seen").exists());
 }
 
+/// Hub intake d8c8082e: a single wedged `systemctl show` (busy user manager
+/// under burst starts) must cost one query cap and retry, not fail the whole
+/// capped start closed with "timed out waiting to query systemd scope".
+#[test]
+fn scope_wait_retries_wedged_query_then_accepts_valid_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let systemctl = dir.path().join("systemctl");
+    let id = Uuid::new_v4();
+    let unit = format!("aplexer-workload-{id}");
+    let reported = format!("/user.slice/{unit}.scope");
+    fs::write(
+        &systemctl,
+        format!(
+            "#!/bin/sh\nif [ ! -e \"$0.seen\" ]; then : > \"$0.seen\"; sleep 30; fi\nprintf '%s\\n' '{reported}'\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = Instant::now();
+    let path = wait_for_scope_cgroup_with_budget(
+        id,
+        &unit,
+        &systemctl,
+        "--user",
+        Duration::from_secs(10),
+        Duration::from_millis(200),
+        |path| Ok(Some(path.to_path_buf())),
+    )
+    .expect("a wedged first query must be retried, not fail the start");
+    assert_eq!(
+        path,
+        Path::new(CGROUP_V2_ROOT).join(reported.trim_start_matches('/'))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the retry must land inside the overall budget"
+    );
+}
+
+/// The flip side: a scope that never publishes still fails closed, naming
+/// the scope, once the overall budget -- not one query -- is spent.
+#[test]
+fn scope_wait_names_scope_when_overall_budget_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let systemctl = dir.path().join("systemctl");
+    let id = Uuid::new_v4();
+    let unit = format!("aplexer-workload-{id}");
+    fs::write(&systemctl, "#!/bin/sh\nprintf '\\n'\n").unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let started = Instant::now();
+    let error = wait_for_scope_cgroup_with_budget(
+        id,
+        &unit,
+        &systemctl,
+        "--user",
+        Duration::from_millis(400),
+        Duration::from_millis(100),
+        |path| Ok(Some(path.to_path_buf())),
+    )
+    .expect_err("an unpublished scope must fail closed, not wait forever");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("{unit}.scope")),
+        "the deadline must name the scope, got: {message}"
+    );
+    assert!(
+        message.contains("to appear"),
+        "the deadline must read as a scope-appearance timeout, got: {message}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the overall budget must bound the wait"
+    );
+}
+
 #[test]
 fn system_helpers_resolve_without_ambient_path() {
     for helper in ["systemd-run", "systemctl", "sleep"] {

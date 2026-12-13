@@ -27,7 +27,8 @@ use super::{
     check_cgroup_cleanup_deadline, command_output_until, current_cgroup_identity,
     kill_cgroup_path_until, read_counter, signal_cgroup_path_until, system_scope_escape_decision,
     systemd_run_scope, trusted_system_helper, verify_recorded_cgroup_identity,
-    wait_for_scope_cgroup, CGROUP_V2_ROOT,
+    wait_for_scope_cgroup, CGROUP_V2_ROOT, SCOPE_APPEAR_TIMEOUT, SCOPE_POLL_INITIAL,
+    SCOPE_POLL_MAX, SCOPE_QUERY_TIMEOUT, SCOPE_TEARDOWN_QUERY_TIMEOUT,
 };
 use crate::{ensure_sigchld_compatible_for_child_management, CgroupIdentity, Limits};
 
@@ -178,7 +179,7 @@ impl ScopePlan {
             &self.identity,
             &self.systemctl,
             self.bus_flag,
-            Duration::from_secs(5),
+            SCOPE_APPEAR_TIMEOUT,
         )
         .context("limits fail closed")?;
         verify_delegated_controllers(&path, &self.limits)?;
@@ -243,30 +244,58 @@ impl ScopePlan {
     }
 
     fn query_scope_path(&self) -> Result<PathBuf> {
-        let mut command = Command::new(&self.systemctl);
-        command.args([
-            self.bus_flag,
-            "show",
-            &format!("{}.scope", self.unit),
-            "-p",
-            "ControlGroup",
-            "--value",
-        ]);
-        let output = command_output_until(
-            &mut command,
-            Instant::now() + Duration::from_secs(5),
-            "query systemd scope for teardown",
-        )?;
-        if !output.status.success() {
-            bail!("systemctl show exited with {}", output.status);
+        self.query_scope_path_with_budget(SCOPE_TEARDOWN_QUERY_TIMEOUT, SCOPE_QUERY_TIMEOUT)
+    }
+
+    /// [`query_scope_path`] with explicit budgets, so tests can prove the
+    /// retry without waiting out the production bounds. A scope that was
+    /// slow to publish is slow to query back: a wedged or failed `systemctl
+    /// show` is retried inside the overall budget, and only an exhausted
+    /// budget (or hostile evidence, which still fails closed immediately)
+    /// gives up and leaves the member-kill to the unit-stop fallback.
+    fn query_scope_path_with_budget(
+        &self,
+        overall_timeout: Duration,
+        query_timeout: Duration,
+    ) -> Result<PathBuf> {
+        let deadline = Instant::now() + overall_timeout;
+        let mut poll = SCOPE_POLL_INITIAL;
+        loop {
+            if Instant::now() >= deadline {
+                bail!("scope has no queryable ControlGroup to tear down");
+            }
+            let query_deadline = (Instant::now() + query_timeout).min(deadline);
+            let mut command = Command::new(&self.systemctl);
+            command.args([
+                self.bus_flag,
+                "show",
+                &format!("{}.scope", self.unit),
+                "-p",
+                "ControlGroup",
+                "--value",
+            ]);
+            match command_output_until(
+                &mut command,
+                query_deadline,
+                "query systemd scope for teardown",
+            ) {
+                Ok(output) if output.status.success() => {
+                    let value = std::str::from_utf8(&output.stdout)
+                        .context("decode systemd ControlGroup output")?
+                        .trim();
+                    if value.is_empty() || value == "/" {
+                        // Not assigned yet under a busy manager: poll again.
+                    } else {
+                        return super::control_group_locator(self.id, value);
+                    }
+                }
+                // A failed, unassigned, or wedged query is transient: poll
+                // again inside the overall budget.
+                Ok(_) | Err(_) => {}
+            }
+            thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+            poll = (poll * 2).min(SCOPE_POLL_MAX);
         }
-        let value = std::str::from_utf8(&output.stdout)
-            .context("decode systemd ControlGroup output")?
-            .trim();
-        if value.is_empty() || value == "/" {
-            bail!("scope has no ControlGroup to tear down");
-        }
-        super::control_group_locator(self.id, value)
     }
 }
 
@@ -586,6 +615,49 @@ mod tests {
         assert!(
             error.is_err(),
             "an unpopulated scope must not yield a leader pid"
+        );
+    }
+
+    /// Hub intake d8c8082e: the teardown query gets the same retry patience
+    /// as appearance -- one wedged `systemctl show` must not surrender the
+    /// locator and leave a possibly-live scope to the unit-stop fallback.
+    #[test]
+    pub(super) fn teardown_query_retries_wedged_manager() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let systemctl = dir.path().join("systemctl");
+        let id = Uuid::new_v4();
+        let unit = format!("aplexer-workload-{id}");
+        let reported = format!("/user.slice/{unit}.scope");
+        fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nif [ ! -e \"$0.seen\" ]; then : > \"$0.seen\"; sleep 30; fi\nprintf '%s\\n' '{reported}'\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let plan = ScopePlan {
+            id,
+            unit: unit.clone(),
+            bus_flag: "--user",
+            systemd_run: PathBuf::from("/usr/bin/systemd-run"),
+            systemctl,
+            identity: current_cgroup_identity().unwrap(),
+            limits: Limits {
+                memory_bytes: Some(1024),
+                pids: None,
+                cpu_quota_us: None,
+                cpu_period_us: None,
+            },
+        };
+        let path = plan
+            .query_scope_path_with_budget(Duration::from_secs(10), Duration::from_millis(200))
+            .expect("a wedged first teardown query must be retried");
+        assert_eq!(
+            path,
+            Path::new(CGROUP_V2_ROOT).join(reported.trim_start_matches('/'))
         );
     }
 }
