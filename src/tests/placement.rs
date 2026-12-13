@@ -160,10 +160,10 @@ fn placement_summary_is_the_wire_shape() {
     assert_eq!(missing["vulnerable_to_user_manager_exit"], false);
 }
 
-/// The `a start` warning fires only for the vulnerable placement,
-/// names the cgroup and the command that kills it, and stays silent
-/// for unknown data (a dead record must not be warned about as if it
-/// were a placement decision).
+/// The `a start` warning fires for the vulnerable placement and for any
+/// named systemd unit tether, names the cgroup and the command/unit that
+/// kills it, and stays silent for unknown data (a dead record must not be
+/// warned about as if it were a placement decision).
 #[test]
 fn start_warning_fires_only_for_the_user_manager_subtree() {
     use std::collections::BTreeMap;
@@ -227,6 +227,82 @@ fn start_warning_fires_only_for_the_user_manager_subtree() {
     )))
     .is_none());
     assert!(start_placement_warning(&record_with_worker_cgroup(None)).is_none());
+}
+
+/// Hub intake e097746d: `experiment-supervision` lived inside
+/// `supervision.service` and died when that unit stopped. A worker in a
+/// leaf unit must be warned about that unit's stop/restart, in addition to
+/// (not instead of) the per-user manager warning.
+#[test]
+fn start_warning_names_parent_unit_tether() {
+    use std::collections::BTreeMap;
+
+    fn record_with_worker_cgroup(cgroup: &str) -> SessionRecord {
+        let id = uuid::Uuid::new_v4();
+        SessionRecord {
+            parent_session: None,
+            schema_version: crate::SCHEMA_VERSION,
+            id,
+            workspace: "/tmp/w".into(),
+            tag: "experiment-supervision".into(),
+            engine: "shell".into(),
+            profile: None,
+            command: vec!["sh".into()],
+            cwd: "/tmp".into(),
+            env: BTreeMap::new(),
+            env_unset: Vec::new(),
+            limits: crate::Limits::default(),
+            history_bytes: 1024,
+            deadline_ms: None,
+            deadline_exceeded: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            last_activity_ms: None,
+            last_accessed_ms: None,
+            reported_state: None,
+            reported_state_at_ms: None,
+            reported_state_event_ms: None,
+            reported_state_engine_session_id: None,
+            agent_override: None,
+            phase: crate::Phase::Running,
+            worker_pid: None,
+            workload_pid: None,
+            worker_cgroup: Some(cgroup.to_string()),
+            workload_cgroup: None,
+            containment_cgroup: None,
+            containment_cgroup_identity: None,
+            containment_empty: Some(false),
+            labels: Default::default(),
+            socket_path: format!("/tmp/{id}.sock").into(),
+            history_path: format!("/tmp/{id}.history").into(),
+            exit: None,
+            error: None,
+        }
+    }
+
+    // The intake's own placement: user-manager subtree AND leaf unit.
+    let tethered = record_with_worker_cgroup(
+        "/user.slice/user-1000.slice/user@1000.service/app.slice/supervision.service",
+    );
+    let warning = start_placement_warning(&tethered).expect("unit tether warns");
+    assert!(warning.contains("supervision.service"), "{warning}");
+    assert!(warning.contains("stopping or restarting"), "{warning}");
+    // The per-user manager killer still applies beneath the unit.
+    assert!(warning.contains("systemctl --user exit"), "{warning}");
+
+    // A system-slice unit was previously silent; its restart kills the
+    // worker just the same, so it must warn now.
+    let system_tethered = record_with_worker_cgroup("/system.slice/supervision.service");
+    let system_warning =
+        start_placement_warning(&system_tethered).expect("system unit tether warns");
+    assert!(
+        system_warning.contains("supervision.service"),
+        "{system_warning}"
+    );
+    assert!(
+        system_warning.contains("stopping or restarting"),
+        "{system_warning}"
+    );
 }
 
 /// The uid behind a `user-<uid>.slice` component, for asking the right

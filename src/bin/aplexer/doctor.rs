@@ -211,6 +211,15 @@ pub(crate) fn launch_placement_check(paths: &Paths) -> Value {
     } else if let Some(advice) = advice {
         detail.push_str(&format!("; note: {advice}"));
     }
+    if let Some(unit) = own_cgroup
+        .as_deref()
+        .and_then(aplexer::placement::systemd_unit_from_cgroup)
+    {
+        detail.push_str(&format!(
+            "; launched inside systemd unit {}: stopping or restarting that unit will kill sessions started here together (Hub intake e097746d)",
+            unit.unit_name()
+        ));
+    }
     if !vulnerable_sessions.is_empty() {
         detail.push_str(&format!(
             "; {} active session(s) recorded inside the per-user manager failure domain",

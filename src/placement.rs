@@ -319,23 +319,48 @@ pub fn placement_summary(cgroup: Option<&str>) -> serde_json::Value {
 }
 
 /// The one-line warning `a start` prints when the freshly started session's
-/// worker landed in the issue #1 failure domain. `None` when the worker's
-/// placement is unknown (never warn on absent data) or not vulnerable --
-/// the issue asks aplexer to warn clearly, not to fail, and a session that
-/// is running fine should not be talked down.
+/// worker landed in a systemd teardown domain. `None` when the worker's
+/// placement is unknown (never warn on absent data) and it sits outside any
+/// named systemd unit -- the issue asks aplexer to warn clearly, not to
+/// fail, and a session that is running fine should not be talked down.
+///
+/// Two tethers, one warning: beneath the per-user manager (issue #1:
+/// `systemctl --user exit` kills the whole subtree) and inside a named
+/// systemd unit (Hub intake e097746d: `experiment-supervision` lived inside
+/// `supervision.service` and died ~6d later when that unit stopped,
+/// tearing down its cgroup; `setsid()` changes session, not cgroup, so the
+/// worker never escapes its parent unit on its own). A user-manager session
+/// inside a leaf unit names both killers; a system-slice session inside a
+/// unit (previously silent) now names its unit too.
 pub fn start_placement_warning(record: &SessionRecord) -> Option<String> {
     let cgroup = record.worker_cgroup.as_deref()?;
     let placement = classify_cgroup_path(cgroup);
-    if !placement.vulnerable_to_user_manager_exit() {
+    let unit = systemd_unit_from_cgroup(cgroup);
+    if !placement.vulnerable_to_user_manager_exit() && unit.is_none() {
         return None;
     }
-    let advice = placement
-        .advice()
-        .unwrap_or("see `a doctor` for placement advice");
+    let mut causes: Vec<String> = Vec::new();
+    if placement.vulnerable_to_user_manager_exit() {
+        causes.push(
+            "beneath the per-user systemd manager (user@<uid>.service): `systemctl --user exit` \
+             (e.g. at logout) will kill this session's worker and workload together"
+                .to_string(),
+        );
+    }
+    if let Some(scope) = unit.as_ref() {
+        causes.push(format!(
+            "inside systemd unit {}: stopping or restarting that unit will kill this \
+             session's worker and workload together",
+            scope.unit_name()
+        ));
+    }
+    let advice = placement.advice().unwrap_or(
+        "start aplexer outside the unit, or set APLEXER_LAUNCH_SYSTEM_SCOPE=system to launch \
+         workers in a system-manager scope",
+    );
     Some(format!(
-        "warning: session {} worker is in cgroup {cgroup}, beneath the per-user systemd \
-         manager (user@<uid>.service): `systemctl --user exit` (e.g. at logout) will kill \
-         this session's worker and workload together; {advice}",
-        record.id
+        "warning: session {} worker is in cgroup {cgroup}, {}; {advice}",
+        record.id,
+        causes.join("; "),
     ))
 }
