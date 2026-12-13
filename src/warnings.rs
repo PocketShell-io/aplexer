@@ -195,8 +195,10 @@ pub struct OomEvidence {
 }
 
 /// [`OomEvidence::manager_pressure`]: how many processes the kernel OOM
-/// killer killed under the same per-user manager, in which units, most
-/// recently when.
+/// killer killed under the same per-user manager since this session was
+/// born, in which units, most recently when. Every counted kill is
+/// strictly after the session's birth (see [`post_birth_oom_kills`]); a
+/// previous tenant's storm never inflates the count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerOomPressure {
     /// Number of journal OOM-kill lines in the lookback window.
@@ -251,22 +253,55 @@ fn oom_evidence_for(_record: &SessionRecord, _now: u64) -> OomEvidence {
     OomEvidence::default()
 }
 
+/// Cache key for [`cached_user_manager_oom_kills`]: the manager plus the
+/// queried window bounds.
+#[cfg(target_os = "linux")]
+type ManagerOomWindow = (u32, u64, u64);
+
+/// The per-user manager's journal OOM kills for one queried window,
+/// cached per process. The key includes the window bounds: sweeps run over
+/// many records with slightly different `now` clocks, and a bound-agnostic
+/// cache would serve one record's window as another's.
 #[cfg(target_os = "linux")]
 fn cached_user_manager_oom_kills(
     uid: u32,
     since_ms: u64,
     until_ms: u64,
 ) -> Vec<crate::JournalOomKill> {
-    static KILLS: OnceLock<Mutex<HashMap<u32, Vec<crate::JournalOomKill>>>> = OnceLock::new();
+    static KILLS: OnceLock<Mutex<HashMap<ManagerOomWindow, Vec<crate::JournalOomKill>>>> =
+        OnceLock::new();
     let cache = KILLS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(kills) = cache.lock().ok().and_then(|cache| cache.get(&uid).cloned()) {
+    if let Some(kills) = cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&(uid, since_ms, until_ms)).cloned())
+    {
         return kills;
     }
     let kills = crate::user_manager_oom_kills(uid, since_ms, until_ms);
     if let Ok(mut cache) = cache.lock() {
-        cache.insert(uid, kills.clone());
+        cache.insert((uid, since_ms, until_ms), kills.clone());
     }
     kills
+}
+
+/// OOM kills that can have threatened this session: only kills strictly
+/// after the session's birth (past the [`MANAGER_BOOT_SKEW_MS`] clock-
+/// truncation margin, the same bar as the unit-kill tier) count as
+/// manager-wide pressure. A kill from before the session existed -- a
+/// previous tenant's storm in a recycled standing session, or a neighbor's
+/// capped run that already ended -- is never this crash's cause; counting
+/// it inflated `kills` and misattributed the death (Hub intake 5e2fe432:
+/// the 24h lookback reached past the dead session's birth).
+#[cfg(target_os = "linux")]
+pub(crate) fn post_birth_oom_kills(
+    kills: Vec<crate::JournalOomKill>,
+    created_at_ms: u64,
+) -> Vec<crate::JournalOomKill> {
+    kills
+        .into_iter()
+        .filter(|kill| kill.at_ms > created_at_ms.saturating_add(MANAGER_BOOT_SKEW_MS))
+        .collect()
 }
 
 /// Query the systemd journal for the record's own unit and its per-user
@@ -292,11 +327,15 @@ fn resolve_oom_evidence(record: &SessionRecord, now: u64) -> OomEvidence {
         == crate::placement::CgroupPlacement::UserManager
     {
         if let Some(uid) = crate::placement::user_manager_uid_from_cgroup(cgroup) {
-            let kills = cached_user_manager_oom_kills(
-                uid,
-                now.saturating_sub(OOM_PRESSURE_LOOKBACK_MS),
-                now,
-            );
+            // The lookback reaches a day back, but no kill can precede the
+            // session's birth: clamp the query and drop pre-birth lines so
+            // a restarted standing session never inherits the previous
+            // tenant's storm (Hub intake 5e2fe432).
+            let since_ms = now
+                .saturating_sub(OOM_PRESSURE_LOOKBACK_MS)
+                .max(record.created_at_ms);
+            let kills = cached_user_manager_oom_kills(uid, since_ms, now);
+            let kills = post_birth_oom_kills(kills, record.created_at_ms);
             if !kills.is_empty() {
                 let mut units: Vec<String> = Vec::new();
                 for kill in &kills {
@@ -538,8 +577,9 @@ fn unit_teardown_for(_record: &SessionRecord) -> Option<u64> {
 /// from the same machine (session start from `now_ms`, manager boot from
 /// kernel `btime` plus a monotonic offset), so seconds of disagreement are
 /// impossible; the margin only guards second-resolution truncation, never a
-/// real ordering.
-const MANAGER_BOOT_SKEW_MS: u64 = 5_000;
+/// real ordering. The OOM-evidence tiers reuse the same bar for the same
+/// reason (see [`post_birth_oom_kills`]).
+pub(crate) const MANAGER_BOOT_SKEW_MS: u64 = 5_000;
 
 /// Attribute a dead-worker crash to a per-user systemd manager teardown,
 /// the session's own systemd unit being OOM-killed, its owning unit
@@ -597,6 +637,12 @@ fn attribute_systemd_teardown(
     if let Some(pressure) = oom_evidence.and_then(|oom| oom.manager_pressure.as_ref()) {
         if pressure.kills > 0
             && pressure.last_kill_ms != 0
+            // The resolver already drops pre-birth kills; this guards the
+            // same bar for injected evidence and any future resolver
+            // change, mirroring the unit-kill tier: a storm that predates
+            // the session (Hub intake 5e2fe432) is never its kill source.
+            && pressure.last_kill_ms
+                > record.created_at_ms.saturating_add(MANAGER_BOOT_SKEW_MS)
             // The pressure journal is the per-user manager's; a worker
             // outside that tree (login session, system slice) was not
             // threatened by it. Mirrors the resolver's own guard.

@@ -3,7 +3,7 @@ use crate::record::ExitInfo;
 use crate::warnings::{
     acknowledge_warnings, diagnostic_error_for_record, load_warning_for, load_warnings,
     record_warning, select_warnings, sweep_warnings, warning_for_record, ManagerOomPressure,
-    OomEvidence, WarningKind,
+    OomEvidence, WarningKind, MANAGER_BOOT_SKEW_MS,
 };
 
 fn test_paths(root: &std::path::Path) -> Paths {
@@ -811,6 +811,87 @@ fn manager_oom_pressure_is_named_as_the_likely_kill_source() {
         "{detail}"
     );
     assert!(!detail.contains("tearing down every session"), "{detail}");
+}
+
+/// Hub intake 5e2fe432: the manager-pressure tier once blamed any kill in
+/// the 24h lookback, even a storm that predated the session -- a
+/// restarted standing session inheriting the previous tenant's kills, or
+/// a neighbor's capped run that already ended. Only kills after the
+/// session's birth count: older pressure stays generic.
+#[test]
+fn manager_pressure_predating_the_session_stays_generic() {
+    let record = oom_fixture(Some(&user_manager_cgroup()));
+    for last_kill_ms in [
+        TEARDOWN_CREATED - 60_000,
+        TEARDOWN_CREATED,
+        TEARDOWN_CREATED + MANAGER_BOOT_SKEW_MS,
+    ] {
+        let evidence = pressure_evidence(3, &["app.slice"], last_kill_ms);
+        let (_, detail) = crate::warnings::warning_for_record_with(
+            &record,
+            TEARDOWN_NOW,
+            Some(TEARDOWN_BOOT_OLDER),
+            None,
+            Some(&evidence),
+        )
+        .expect("dead worker still warns");
+        assert!(
+            detail.contains("termination signal and kill source are unknown"),
+            "{detail}"
+        );
+        assert!(!detail.contains("OOM killer"), "{detail}");
+    }
+}
+
+#[test]
+fn manager_pressure_just_after_birth_skew_is_attributed() {
+    // The bar is the shared clock-truncation margin: one ms past it the
+    // same storm attributes, mirroring the unit-kill tier.
+    let record = oom_fixture(Some(&user_manager_cgroup()));
+    let evidence = pressure_evidence(
+        2,
+        &["app.slice", "-.slice"],
+        TEARDOWN_CREATED + MANAGER_BOOT_SKEW_MS + 1,
+    );
+    let (kind, detail) = crate::warnings::warning_for_record_with(
+        &record,
+        TEARDOWN_NOW,
+        Some(TEARDOWN_BOOT_OLDER),
+        None,
+        Some(&evidence),
+    )
+    .expect("dead worker still warns");
+    assert_eq!(kind, WarningKind::Crash);
+    assert!(detail.contains("likely kill source"), "{detail}");
+}
+
+/// The resolver-level filter behind the same bar: pre-birth journal lines
+/// never reach the count, so `kills` names only kills that could have
+/// threatened this session.
+#[cfg(target_os = "linux")]
+#[test]
+fn post_birth_oom_kills_drops_pre_birth_storms() {
+    let kills = vec![
+        crate::JournalOomKill {
+            at_ms: TEARDOWN_CREATED - 3_600_000,
+            unit: Some("app.slice".to_string()),
+        },
+        crate::JournalOomKill {
+            at_ms: TEARDOWN_CREATED,
+            unit: Some("app.slice".to_string()),
+        },
+        crate::JournalOomKill {
+            at_ms: TEARDOWN_CREATED + MANAGER_BOOT_SKEW_MS,
+            unit: Some("app.slice".to_string()),
+        },
+        crate::JournalOomKill {
+            at_ms: TEARDOWN_CREATED + 60_000,
+            unit: Some("aplexer-workload-n.scope".to_string()),
+        },
+    ];
+    let kept = crate::warnings::post_birth_oom_kills(kills, TEARDOWN_CREATED);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].at_ms, TEARDOWN_CREATED + 60_000);
 }
 
 #[test]
