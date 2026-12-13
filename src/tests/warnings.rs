@@ -88,6 +88,65 @@ fn predicate_flags_oom_broken_and_failed_but_not_a_plain_exit() {
     assert!(warning_for_record(&exited).is_none());
 }
 
+/// The OOM detail names the real victim: a SIGKilled leader means the
+/// workload was OOM-killed, but a leader that ended on its own means only
+/// a non-leader cgroup member was (intake f7448b57: sessions e85cc381
+/// exited 0 and 589d9f42 exited 124, both with the OOM counter tripped,
+/// were warned as "workload was killed" -- sessions never killed).
+#[test]
+fn oom_detail_distinguishes_leader_kill_from_member_kill() {
+    let ws = PathBuf::from("/tmp/aplexer-warnings-test");
+    let exited_with = |code: Option<i32>, signal: Option<i32>| {
+        let mut record = SessionRecord::fixture(ws.clone(), "oomed");
+        record.phase = Phase::Exited;
+        record.exit = Some(ExitInfo {
+            code,
+            signal,
+            oom_killed: true,
+            exited_at_ms: crate::util::now_ms(),
+        });
+        warning_for_record(&record).unwrap()
+    };
+
+    // Leader SIGKilled: the workload was OOM-killed (the intake's real
+    // crash: code None, signal 9; plus the shell 128+9 convention).
+    for (code, signal) in [(None, Some(9)), (Some(137), Some(9)), (Some(137), None)] {
+        let (kind, detail) = exited_with(code, signal);
+        assert_eq!(kind, WarningKind::Oom);
+        assert!(
+            detail.starts_with("workload was killed by the kernel OOM killer"),
+            "{detail}"
+        );
+    }
+    // No status at all: nothing proves the leader survived, keep the
+    // workload claim.
+    let (kind, detail) = exited_with(None, None);
+    assert_eq!(kind, WarningKind::Oom);
+    assert!(
+        detail.starts_with("workload was killed by the kernel OOM killer"),
+        "{detail}"
+    );
+
+    // Leader ended on its own: only a member was OOM-killed, and the
+    // detail must not claim the workload was killed.
+    for (code, signal) in [
+        (Some(0), None),
+        (Some(124), None),
+        (Some(1), None),
+        (None, Some(15)),
+    ] {
+        let (kind, detail) = exited_with(code, signal);
+        assert_eq!(kind, WarningKind::Oom);
+        assert!(
+            detail.contains(
+                "was killed by the kernel OOM killer, but the workload itself ended on its own"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.starts_with("workload was killed"), "{detail}");
+    }
+}
+
 #[test]
 fn warning_is_write_once_and_acknowledge_removes_it() {
     let root = tempfile::tempdir().unwrap();

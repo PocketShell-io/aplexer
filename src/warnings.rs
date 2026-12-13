@@ -47,7 +47,11 @@ pub const WARNINGS_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarningKind {
-    /// The workload was killed by the kernel OOM killer (`ExitInfo::oom_killed`).
+    /// The workload's cgroup saw a kernel OOM kill (`ExitInfo::oom_killed`).
+    /// Usually the workload leader itself was SIGKilled; sometimes only a
+    /// non-leader member was killed while the leader ended on its own (see
+    /// [`oom_detail`]) -- still an OOM event in this session's containment,
+    /// but not a killed workload, and the detail says which.
     Oom,
     /// The session crashed: the worker died without any recorded exit
     /// (`observed_state` == `broken`), or recorded a fatal error
@@ -341,13 +345,7 @@ pub fn warning_for_record_with(
 ) -> Option<(WarningKind, String)> {
     if let Some(exit) = &record.exit {
         if exit.oom_killed {
-            return Some((
-                WarningKind::Oom,
-                format!(
-                    "workload was killed by the kernel OOM killer (code {:?}, signal {:?})",
-                    exit.code, exit.signal
-                ),
-            ));
+            return Some((WarningKind::Oom, oom_detail(exit)));
         }
     }
     if is_finished_exiting_corpse(record) {
@@ -391,6 +389,38 @@ pub fn warning_for_record_with(
         ));
     }
     None
+}
+
+/// The OOM-kill detail, truthful about WHO the kernel killed.
+///
+/// `ExitInfo::oom_killed` is the session cgroup's cumulative OOM-kill
+/// counter moving since session start: it fires for ANY member process,
+/// not just the workload leader. When the leader itself was SIGKilled --
+/// raw signal 9, or the shell's 128+SIGKILL convention surfacing as exit
+/// code 137 with no signal -- the workload was OOM-killed. But a leader
+/// that ended on its own terms proves the opposite: it exited (even 0,
+/// intake f7448b57's session e85cc381) or died by another hand (even
+/// `timeout`'s 124, session 589d9f42), and only a non-leader member was
+/// OOM-killed. The old detail claimed "workload was killed" in both
+/// cases, filing crash-triage intakes for sessions that were never
+/// killed; the member branch says so explicitly so triage can file it as
+/// known-benign. An exit with no status at all stays with the workload
+/// claim: there is nothing to prove the leader survived.
+fn oom_detail(exit: &ExitInfo) -> String {
+    const SIGKILL: i32 = 9;
+    let leader_sigkilled =
+        exit.signal == Some(SIGKILL) || (exit.signal.is_none() && exit.code == Some(128 + SIGKILL));
+    if leader_sigkilled || (exit.code.is_none() && exit.signal.is_none()) {
+        format!(
+            "workload was killed by the kernel OOM killer (code {:?}, signal {:?})",
+            exit.code, exit.signal
+        )
+    } else {
+        format!(
+            "a process in this session's cgroup was killed by the kernel OOM killer, but the workload itself ended on its own (code {:?}, signal {:?}), so the workload was not OOM-killed",
+            exit.code, exit.signal
+        )
+    }
 }
 
 /// The manager boot for a record, best-effort and cached per process: the
