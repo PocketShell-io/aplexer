@@ -147,6 +147,71 @@ fn oom_detail_distinguishes_leader_kill_from_member_kill() {
     }
 }
 
+/// A capped session's OOM detail names the cap (intake f6dadf07): the
+/// session's own limit and host-wide pressure need opposite remedies
+/// (raise `--memory` vs add host headroom), and the old detail gave
+/// triage no hint the session was capped at all. An uncapped session's
+/// detail stays byte-identical.
+#[test]
+fn oom_detail_names_configured_memory_limit() {
+    let ws = PathBuf::from("/tmp/aplexer-warnings-test");
+    let oomed_with = |code: Option<i32>, signal: Option<i32>, memory_bytes: Option<u64>| {
+        let mut record = SessionRecord::fixture(ws.clone(), "oomed");
+        record.phase = Phase::Exited;
+        record.limits.memory_bytes = memory_bytes;
+        record.exit = Some(ExitInfo {
+            code,
+            signal,
+            oom_killed: true,
+            exited_at_ms: crate::util::now_ms(),
+        });
+        warning_for_record(&record).unwrap()
+    };
+
+    // The intake's own shape: leader SIGKilled (shell 137, no signal)
+    // under Hub's 1.5 GiB cap.
+    let (kind, detail) = oomed_with(Some(137), None, Some(1_572_864_000));
+    assert_eq!(kind, WarningKind::Oom);
+    assert!(
+        detail.starts_with("workload was killed by the kernel OOM killer"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(
+            "the session had a 1.5G memory limit, so the workload likely exceeded its own cap"
+        ),
+        "{detail}"
+    );
+
+    // Member kill under a cap: the workload-survived verdict stands, and
+    // the cap clause blames the killed member, not the workload.
+    let (kind, detail) = oomed_with(Some(0), None, Some(1_572_864_000));
+    assert_eq!(kind, WarningKind::Oom);
+    assert!(
+        detail.contains("so the workload was not OOM-killed"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(
+            "the session had a 1.5G memory limit, so the killed process likely exceeded the session's own cap"
+        ),
+        "{detail}"
+    );
+
+    // No cap configured: the detail is exactly the pre-cap text, so
+    // uncapped sessions (and their triage matchers) see no change.
+    let (_, detail) = oomed_with(Some(137), None, None);
+    assert_eq!(
+        detail,
+        "workload was killed by the kernel OOM killer (code Some(137), signal None)"
+    );
+    let (_, detail) = oomed_with(Some(0), None, None);
+    assert_eq!(
+        detail,
+        "a process in this session's cgroup was killed by the kernel OOM killer, but the workload itself ended on its own (code Some(0), signal None), so the workload was not OOM-killed"
+    );
+}
+
 #[test]
 fn warning_is_write_once_and_acknowledge_removes_it() {
     let root = tempfile::tempdir().unwrap();

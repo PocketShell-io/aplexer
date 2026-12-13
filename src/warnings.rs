@@ -345,7 +345,10 @@ pub fn warning_for_record_with(
 ) -> Option<(WarningKind, String)> {
     if let Some(exit) = &record.exit {
         if exit.oom_killed {
-            return Some((WarningKind::Oom, oom_detail(exit)));
+            return Some((
+                WarningKind::Oom,
+                oom_detail(exit, record.limits.memory_bytes),
+            ));
         }
     }
     if is_finished_exiting_corpse(record) {
@@ -406,11 +409,22 @@ pub fn warning_for_record_with(
 /// killed; the member branch says so explicitly so triage can file it as
 /// known-benign. An exit with no status at all stays with the workload
 /// claim: there is nothing to prove the leader survived.
-fn oom_detail(exit: &ExitInfo) -> String {
+///
+/// When the session was started with a memory limit, the detail also
+/// names that cap: the kill source is then likely the session's own cap
+/// (intake f6dadf07: a 1.5 GiB cap killed a zcodex workload on
+/// 2026-12-10, and the old detail gave triage no hint the session was
+/// capped at all) versus host-wide memory pressure (no cap configured:
+/// the host ran out, not the session). `oom_killed` is the session
+/// cgroup's cumulative OOM-kill counter, which also trips for
+/// host-global kills of members, so the clause says "likely", not
+/// "certainly".
+fn oom_detail(exit: &ExitInfo, memory_limit_bytes: Option<u64>) -> String {
     const SIGKILL: i32 = 9;
     let leader_sigkilled =
         exit.signal == Some(SIGKILL) || (exit.signal.is_none() && exit.code == Some(128 + SIGKILL));
-    if leader_sigkilled || (exit.code.is_none() && exit.signal.is_none()) {
+    let workload_killed = leader_sigkilled || (exit.code.is_none() && exit.signal.is_none());
+    let base = if workload_killed {
         format!(
             "workload was killed by the kernel OOM killer (code {:?}, signal {:?})",
             exit.code, exit.signal
@@ -420,6 +434,41 @@ fn oom_detail(exit: &ExitInfo) -> String {
             "a process in this session's cgroup was killed by the kernel OOM killer, but the workload itself ended on its own (code {:?}, signal {:?}), so the workload was not OOM-killed",
             exit.code, exit.signal
         )
+    };
+    let Some(limit) = memory_limit_bytes else {
+        return base;
+    };
+    // The victim differs per branch (the workload vs one of its members),
+    // so the cap clause names who likely exceeded it.
+    let cap = if workload_killed {
+        format!(
+            "the session had a {} memory limit, so the workload likely exceeded its own cap rather than host memory running out",
+            format_memory_limit(limit)
+        )
+    } else {
+        format!(
+            "the session had a {} memory limit, so the killed process likely exceeded the session's own cap rather than host memory running out",
+            format_memory_limit(limit)
+        )
+    };
+    format!("{base}; {cap}")
+}
+
+/// The session's configured memory cap as triage reads it (`1.5G`,
+/// `512M`): same buckets as the status bar's `format_bytes`, local here
+/// because that helper lives in the CLI binary, not the library.
+fn format_memory_limit(bytes: u64) -> String {
+    const KI: u64 = 1024;
+    const MI: u64 = KI * 1024;
+    const GI: u64 = MI * 1024;
+    if bytes >= GI {
+        format!("{:.1}G", bytes as f64 / GI as f64)
+    } else if bytes >= MI {
+        format!("{:.0}M", bytes as f64 / MI as f64)
+    } else if bytes >= KI {
+        format!("{:.0}K", bytes as f64 / KI as f64)
+    } else {
+        format!("{bytes}B")
     }
 }
 
