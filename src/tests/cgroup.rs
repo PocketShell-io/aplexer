@@ -186,6 +186,7 @@ fn scope_wait_retries_empty_control_group_then_accepts_valid_path() {
         &systemctl,
         "--user",
         Duration::from_secs(1),
+        None,
         |path| {
             validations += 1;
             Ok(Some(path.to_path_buf()))
@@ -228,6 +229,7 @@ fn scope_wait_retries_wedged_query_then_accepts_valid_path() {
         "--user",
         Duration::from_secs(10),
         Duration::from_millis(200),
+        None,
         |path| Ok(Some(path.to_path_buf())),
     )
     .expect("a wedged first query must be retried, not fail the start");
@@ -260,6 +262,7 @@ fn scope_wait_names_scope_when_overall_budget_expires() {
         "--user",
         Duration::from_millis(400),
         Duration::from_millis(100),
+        None,
         |path| Ok(Some(path.to_path_buf())),
     )
     .expect_err("an unpublished scope must fail closed, not wait forever");

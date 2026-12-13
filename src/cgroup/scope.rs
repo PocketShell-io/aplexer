@@ -165,14 +165,17 @@ impl ScopePlan {
     /// briefly-running workload while this verdict is being formed; the
     /// teardown kills it).
     pub fn finish_startup(&self, supervisor: &mut std::process::Child) -> Result<(Cgroup, u32)> {
-        let outcome = self.verify_and_pin();
+        let outcome = self.verify_and_pin(supervisor);
         match outcome {
             Ok((cgroup, leader)) => Ok((cgroup, leader)),
             Err(error) => Err(self.failure_teardown(supervisor, error)),
         }
     }
 
-    fn verify_and_pin(&self) -> Result<(Cgroup, u32)> {
+    fn verify_and_pin(&self, supervisor: &mut std::process::Child) -> Result<(Cgroup, u32)> {
+        // A dead wrapper fails fast with its own exit via the liveness
+        // check in the wait loop; a live one gets the full appearance
+        // budget (Hub triage b4d47037).
         let path = wait_for_scope_cgroup(
             self.id,
             &self.unit,
@@ -180,6 +183,7 @@ impl ScopePlan {
             &self.systemctl,
             self.bus_flag,
             SCOPE_APPEAR_TIMEOUT,
+            Some(supervisor),
         )
         .context("limits fail closed")?;
         verify_delegated_controllers(&path, &self.limits)?;
@@ -206,12 +210,22 @@ impl ScopePlan {
     /// dies first, so a child still waiting for its start signal can never
     /// start; anything that already exec'd is SIGKILLed through the scope;
     /// the removal and unit stop are bookkeeping on the way out.
+    ///
+    /// When the wrapper was already gone before teardown, the appearance
+    /// wait already spent its budget polling for a ControlGroup that never
+    /// published: one last single query (not another 30s retry loop)
+    /// decides the member-kill, so a dead wrapper fails in milliseconds
+    /// instead of stalling teardown too (Hub triage b4d47037).
     fn failure_teardown(
         &self,
         supervisor: &mut std::process::Child,
         error: anyhow::Error,
     ) -> anyhow::Error {
         let mut failures = Vec::new();
+        // Observe before killing: `try_wait` reaps an already-exited
+        // wrapper exactly like the appearance poll does, and
+        // `kill_supervisor_child` tolerates both shapes below.
+        let wrapper_already_gone = !matches!(supervisor.try_wait(), Ok(None));
         match kill_supervisor_child(supervisor) {
             Ok(()) => {}
             Err(cleanup_error) => {
@@ -221,7 +235,22 @@ impl ScopePlan {
         // The authoritative path is known only once the scope query has
         // succeeded; before that, the unit stop is the best-effort fallback
         // (KillMode=control-group takes the members with it).
-        if let Ok(path) = self.query_scope_path() {
+        if wrapper_already_gone {
+            match self.query_scope_path_once(SCOPE_QUERY_TIMEOUT) {
+                Ok(Some(path)) => {
+                    if let Err(cleanup_error) =
+                        kill_cgroup_path_until(&path, Instant::now() + Duration::from_secs(5))
+                    {
+                        failures.push(format!("kill scope members: {cleanup_error:#}"));
+                    }
+                    let _ = fs::remove_dir(&path);
+                }
+                Ok(None) => {}
+                Err(cleanup_error) => {
+                    failures.push(format!("query scope for teardown: {cleanup_error:#}"));
+                }
+            }
+        } else if let Ok(path) = self.query_scope_path() {
             let deadline = Instant::now() + Duration::from_secs(5);
             if let Err(cleanup_error) = kill_cgroup_path_until(&path, deadline) {
                 failures.push(format!("kill scope members: {cleanup_error:#}"));
@@ -264,38 +293,53 @@ impl ScopePlan {
             if Instant::now() >= deadline {
                 bail!("scope has no queryable ControlGroup to tear down");
             }
-            let query_deadline = (Instant::now() + query_timeout).min(deadline);
-            let mut command = Command::new(&self.systemctl);
-            command.args([
-                self.bus_flag,
-                "show",
-                &format!("{}.scope", self.unit),
-                "-p",
-                "ControlGroup",
-                "--value",
-            ]);
-            match command_output_until(
-                &mut command,
-                query_deadline,
-                "query systemd scope for teardown",
+            match self.query_scope_path_once(
+                query_timeout.min(deadline.saturating_duration_since(Instant::now())),
             ) {
-                Ok(output) if output.status.success() => {
-                    let value = std::str::from_utf8(&output.stdout)
-                        .context("decode systemd ControlGroup output")?
-                        .trim();
-                    if value.is_empty() || value == "/" {
-                        // Not assigned yet under a busy manager: poll again.
-                    } else {
-                        return super::control_group_locator(self.id, value);
-                    }
-                }
-                // A failed, unassigned, or wedged query is transient: poll
-                // again inside the overall budget.
-                Ok(_) | Err(_) => {}
+                Ok(Some(path)) => return Ok(path),
+                Ok(None) => {}
+                Err(error) => return Err(error),
             }
             thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
             poll = (poll * 2).min(SCOPE_POLL_MAX);
         }
+    }
+
+    /// One teardown query: `Ok(Some(path))` is the authoritative locator,
+    /// `Ok(None)` means "not assigned, failed, or wedged right now" (the
+    /// caller decides whether to retry), and `Err` is hostile evidence that
+    /// must fail closed immediately rather than being retried.
+    fn query_scope_path_once(&self, query_timeout: Duration) -> Result<Option<PathBuf>> {
+        let mut command = Command::new(&self.systemctl);
+        command.args([
+            self.bus_flag,
+            "show",
+            &format!("{}.scope", self.unit),
+            "-p",
+            "ControlGroup",
+            "--value",
+        ]);
+        // A failed spawn or a helper wedged past the query cap costs one
+        // attempt, never the teardown: the caller retries inside its own
+        // overall budget.
+        let Ok(output) = command_output_until(
+            &mut command,
+            Instant::now() + query_timeout,
+            "query systemd scope for teardown",
+        ) else {
+            return Ok(None);
+        };
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let value = std::str::from_utf8(&output.stdout)
+            .context("decode systemd ControlGroup output")?
+            .trim();
+        if value.is_empty() || value == "/" {
+            // Not assigned yet under a busy manager: poll again.
+            return Ok(None);
+        }
+        super::control_group_locator(self.id, value).map(Some)
     }
 }
 
@@ -348,16 +392,21 @@ fn oom_kill_count(path: &Path) -> u64 {
 
 /// Kill a spawned wrapper child and reap it, tolerating an already-dead
 /// child (its status may have been collected by an earlier best-effort
-/// pass). The wrapper is a pre-reaper-arming startup child, so a plain
-/// blocking `wait` owns its status exactly once.
+/// pass) and an already-reaped one (the scope-appearance poll reaps an
+/// early-exited wrapper via `try_wait` so it can fail fast with the
+/// wrapper's own status). The wrapper is a pre-reaper-arming startup child,
+/// so a plain blocking `wait` owns its status exactly once.
 fn kill_supervisor_child(supervisor: &mut std::process::Child) -> Result<()> {
     match supervisor.kill() {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
         Err(error) => return Err(error).context("kill systemd-run wrapper"),
     }
-    supervisor.wait().context("reap systemd-run wrapper")?;
-    Ok(())
+    match supervisor.wait() {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(error) => Err(error).context("reap systemd-run wrapper"),
+    }
 }
 
 /// Make the manager forget a scope unit after the direct removal.
@@ -658,6 +707,64 @@ mod tests {
         assert_eq!(
             path,
             Path::new(CGROUP_V2_ROOT).join(reported.trim_start_matches('/'))
+        );
+    }
+
+    #[test]
+    pub(super) fn finish_startup_fails_fast_when_wrapper_dies_before_scope_appears() {
+        // Hub triage b4d47037: the scope wait burned its whole budget and
+        // misreported a timeout even when systemd-run had already failed,
+        // wedging the start behind a 5s stall plus a misleading diagnosis.
+        // A dead wrapper must surface its own exit immediately.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let systemctl = directory.path().join("systemctl");
+        // The scope never appears: every query reports "not assigned yet".
+        fs::write(&systemctl, "#!/bin/sh\nprintf '\\n'\n").unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut plan = plan_with_limits(Limits {
+            memory_bytes: Some(64 * 1024 * 1024),
+            pids: None,
+            cpu_quota_us: None,
+            cpu_period_us: None,
+        });
+        plan.systemctl = systemctl;
+
+        let mut supervisor = Command::new("sh")
+            .arg("-c")
+            .arg("exit 3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn already-exiting wrapper");
+        let started = Instant::now();
+        let error = plan
+            .finish_startup(&mut supervisor)
+            .expect_err("a dead wrapper can never produce a scope");
+        let elapsed = started.elapsed();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("wrapper exited"),
+            "the wrapper's death, not a timeout, is the diagnosis: {message}"
+        );
+        assert!(
+            message.contains("exit status: 3"),
+            "the wrapper's own status must survive teardown: {message}"
+        );
+        assert!(
+            !message.contains("timed out"),
+            "no budget may burn once the wrapper is gone: {message}"
+        );
+        assert!(
+            !message.contains("scope teardown failures"),
+            "the poll already reaped the wrapper; teardown must not double-count it: {message}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "fail fast instead of waiting out the scope budget: {elapsed:?}"
         );
     }
 }

@@ -513,8 +513,9 @@ pub(crate) fn wait_for_scope_cgroup(
     systemctl: &Path,
     bus_flag: &str,
     timeout: Duration,
+    supervisor: Option<&mut std::process::Child>,
 ) -> Result<PathBuf> {
-    wait_for_scope_cgroup_with(id, unit, systemctl, bus_flag, timeout, |path| {
+    wait_for_scope_cgroup_with(id, unit, systemctl, bus_flag, timeout, supervisor, |path| {
         validate_recorded_cgroup(id, path, Some(identity))
     })
 }
@@ -545,6 +546,7 @@ pub(crate) fn wait_for_scope_cgroup_with(
     systemctl: &Path,
     bus_flag: &str,
     timeout: Duration,
+    supervisor: Option<&mut std::process::Child>,
     validate: impl FnMut(&Path) -> Result<Option<PathBuf>>,
 ) -> Result<PathBuf> {
     wait_for_scope_cgroup_with_budget(
@@ -554,6 +556,7 @@ pub(crate) fn wait_for_scope_cgroup_with(
         bus_flag,
         timeout,
         SCOPE_QUERY_TIMEOUT,
+        supervisor,
         validate,
     )
 }
@@ -564,7 +567,10 @@ pub(crate) fn wait_for_scope_cgroup_with(
 /// costs at most one `query_timeout` and the remaining overall budget buys
 /// the next poll. Only hostile evidence (a malformed, escaping, or
 /// wrong-session ControlGroup, or a failed validation) fails fast -- that
-/// must stay fail-closed, never retried.
+/// must stay fail-closed, never retried. A dead wrapper also fails fast
+/// with its own exit: nothing else can publish the scope (Hub triage
+/// b4d47037).
+#[allow(clippy::too_many_arguments)] // one identity + two budgets + liveness + verdict per poll
 pub(crate) fn wait_for_scope_cgroup_with_budget(
     id: Uuid,
     unit: &str,
@@ -572,11 +578,27 @@ pub(crate) fn wait_for_scope_cgroup_with_budget(
     bus_flag: &str,
     overall_timeout: Duration,
     query_timeout: Duration,
+    mut supervisor: Option<&mut std::process::Child>,
     mut validate: impl FnMut(&Path) -> Result<Option<PathBuf>>,
 ) -> Result<PathBuf> {
     let deadline = Instant::now() + overall_timeout;
     let mut poll = SCOPE_POLL_INITIAL;
     loop {
+        // The wrapper is the only thing that can bring the scope into
+        // being. When it is already gone, no amount of further polling will
+        // publish a ControlGroup: fail fast with the wrapper's own exit
+        // instead of burning the whole budget and misreporting a timeout.
+        if let Some(child) = supervisor.as_deref_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => bail!(
+                    "systemd-run scope wrapper exited with {status} before scope {unit}.scope appeared; the scope was never created"
+                ),
+                Ok(None) => {}
+                // A transient inspect error must not fail the wait; the
+                // next poll re-checks.
+                Err(_) => {}
+            }
+        }
         if Instant::now() >= deadline {
             bail!("timed out waiting for systemd scope {unit}.scope to appear");
         }
