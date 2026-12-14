@@ -30,14 +30,11 @@ jobs:
         include:
           - runner: macos-15-intel
             arch: x86_64
-          # FAILOVER 2026-12-14: macos-15 (arm) jobs queued 15m01s with no
-          # runner assigned, then cancelled, 3/3 attempts across 3h while
-          # macos-15-intel picked up runners in seconds-to-minutes on the
-          # same runs (e.g. run 49351683716, arm job 151874389756). No test
-          # or smoke step ever executed, so this is runner provisioning, not
-          # a code hang. macos-14 is the same arm64 arch on the M1 pool;
-          # revert to macos-15 once its runners are assignable again.
-          - runner: macos-14
+          # NOTE 2026-12-14: macos-14 was tried as a failover and GitHub
+          # rejects it outright ("configuration 'macos-14-arm64-us-default'
+          # is not supported"), so the arm leg stays on macos-15. If arm
+          # jobs queue-cancel again, that is GitHub arm64 capacity, not code.
+          - runner: macos-15
             arch: arm64
     # macOS runners default TMPDIR to a ~60-char /var/folders path, which
     # blows the 104-byte sockaddr_un budget for session control sockets.
