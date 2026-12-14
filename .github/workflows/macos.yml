@@ -55,9 +55,16 @@ jobs:
         # (workers, PTYs, qemu-free), and parallel binaries oversubscribe
         # the runners into timing flakes. Slower, but the gate must be
         # deterministic.
+        # Step timeout (job timeout stays 60): a hung test binary must fail
+        # here with its partial log, not burn the whole job and cancel with
+        # no diagnosis. Normally ~10 min on either runner.
+        timeout-minutes: 40
         run: cargo test --locked --no-fail-fast -j1 -- --test-threads=4
 
       - name: Smoke start/list/stop on the real binary
+        # Normally ~1 min; bound it so a wedged session fails this step with
+        # logs instead of consuming the job timeout.
+        timeout-minutes: 10
         run: |
           cargo build --locked --bins
           ./target/debug/aplexer --version
