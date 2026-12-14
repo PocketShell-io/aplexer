@@ -358,8 +358,8 @@ pub(crate) fn status_bar_text(ctx: &StatusBarCtx, cols: usize) -> String {
     fit_bar_text(cols, candidates, &format!("{state}  ^b ?"))
 }
 
-/// Redraws the reserved bottom row in place: jump to the last row, clear it,
-/// draw the (reverse-video, full-width) status line, and put the workload's
+/// Redraws the reserved bottom row in place: jump to the last row, overwrite it
+/// with the reverse-video, full-width status line, and put the workload's
 /// cursor and pen back absolutely from the client's own screen model. No-ops
 /// when the current terminal is too small to have a reserved row.
 ///
@@ -698,10 +698,10 @@ pub(crate) fn status_bar_sequence(
         .as_bytes(),
     );
     seq.extend_from_slice(format!("\x1b[{};1H", geom.rows).as_bytes());
-    // Reset the pen BEFORE the erase: the workload's SGR (e.g. PSReadLine's
-    // colours) would otherwise tint the bar, and background-colour-erase
-    // would fill the cleared row with the workload's background.
-    seq.extend_from_slice(b"\x1b[0m\x1b[2K\x1b[7m");
+    // The text is padded to the full row. Overwrite it in place so the bar
+    // stays visible between spinner frames, and reset the workload's pen
+    // before applying reverse video.
+    seq.extend_from_slice(b"\x1b[0m\x1b[7m");
     seq.extend_from_slice(text.as_bytes());
     seq.extend_from_slice(b"\x1b[0m");
     seq.extend_from_slice(restore);

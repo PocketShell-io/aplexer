@@ -818,6 +818,60 @@ fn draw_status_bar_not_reserved_never_writes() {
 }
 
 #[test]
+fn running_status_overwrites_the_padded_row_without_blanking_it() {
+    for cols in [80, 32, 12] {
+        let ctx = status_ctx_for_test(true);
+        {
+            let mut record = ctx.record.lock().unwrap();
+            record.tag = "界".into();
+            record.reported_state = Some("working".into());
+            record.reported_state_at_ms = Some(now_ms());
+        }
+        let geom = TermGeom {
+            rows: 24,
+            cols,
+            reserved: true,
+        };
+        let text = status_bar_text(&ctx, usize::from(cols));
+        let frame = text
+            .chars()
+            .find(|c| SPINNER_FRAMES.contains(c))
+            .expect("running status contains a spinner frame");
+        let next = *SPINNER_FRAMES.iter().find(|&&c| c != frame).unwrap();
+        let next_text = text.replacen(frame, &next.to_string(), 1);
+        let workload_pen = b"\x1b[3;4H\x1b[31m";
+        feed_test_screen(&ctx.screen, workload_pen);
+        let initial = status_bar_redraw_locked(&ctx, geom, &text, false).unwrap();
+        let tick = status_bar_redraw_locked(&ctx, geom, &next_text, false).unwrap();
+
+        assert!(!tick.windows(4).any(|w| w == b"\x1b[2K"));
+        assert!(tick.windows(7).any(|w| w == b"\x1b[1;23r"));
+
+        let mut host = vt100::Parser::new(geom.rows, cols, 0);
+        host.process(b"\x1b[24;1H");
+        host.process("x".repeat(usize::from(cols)).as_bytes());
+        host.process(workload_pen);
+        host.process(&initial);
+        host.process(&tick);
+        assert_eq!(
+            Harness::row(&host, geom.rows - 1, cols).trim_end(),
+            next_text.trim_end(),
+        );
+        assert!(host
+            .screen()
+            .cell(geom.rows - 1, cols - 1)
+            .unwrap()
+            .inverse());
+        assert_eq!(host.screen().cursor_position(), (2, 3));
+        host.process(b"y");
+        assert_eq!(
+            host.screen().cell(2, 3).unwrap().fgcolor(),
+            vt100::Color::Idx(1),
+        );
+    }
+}
+
+#[test]
 fn live_screen_refresh_repaints_model_contents_and_the_bar() {
     let ctx = status_ctx_for_test(true);
     feed_test_screen(&ctx.screen, b"recover-me\r\n");
