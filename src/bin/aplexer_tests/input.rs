@@ -608,7 +608,10 @@ fn scan_double_ctrl_b_is_send_prefix() {
     assert_eq!(bytes(&triple.scan(&[0x02, 0x02, 0x02])), vec![0x02]);
     assert!(!triple.settled());
     assert!(triple.awaiting_key());
-    assert!(matches!(triple.scan(b"d").as_slice(), [InputAction::Detach]));
+    assert!(matches!(
+        triple.scan(b"d").as_slice(),
+        [InputAction::Detach]
+    ));
 }
 
 #[test]
@@ -616,4 +619,117 @@ fn scan_ctrl_b_zero_forwards_both() {
     let mut s = InputScanner::default();
     let actions = s.scan(&[0x02, b'0']);
     assert_eq!(bytes(&actions), vec![0x02, b'0']);
+}
+
+#[test]
+fn scan_encoded_ctrl_b_prefix_across_read_boundaries() {
+    for chord in [
+        &b"\x1b[98;5ud"[..],
+        &b"\x1b[98:66;5:1ud"[..],
+        &b"\x1b[66;5ud"[..],
+        &b"\x1b[27;5;98~d"[..],
+    ] {
+        for split in 1..chord.len() {
+            let mut scanner = InputScanner::default();
+            assert!(
+                scanner.scan(&chord[..split]).is_empty(),
+                "{chord:?}, {split}"
+            );
+            assert!(
+                matches!(
+                    scanner.scan(&chord[split..]).as_slice(),
+                    [InputAction::Detach]
+                ),
+                "{chord:?}, {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scan_encoded_command_keys_and_prefix_release() {
+    let mut scanner = InputScanner::default();
+    assert!(matches!(
+        scanner
+            .scan(b"\x1b[98;5:1u\x1b[98;5:2u\x1b[98;5:3u\x1b[114:82;2u")
+            .as_slice(),
+        [InputAction::Rename]
+    ));
+    assert!(matches!(
+        scanner.scan(b"\x1b[98;5u\x1b[47:63;2u").as_slice(),
+        [InputAction::Help]
+    ));
+    assert!(matches!(
+        scanner.scan(b"\x1b[98;5u\x1b[1;1:1C").as_slice(),
+        [InputAction::Switch(SwitchTarget::Next)]
+    ));
+    assert!(matches!(
+        scanner.scan(b"\x1b[98;5u\x1b[27;1;100~").as_slice(),
+        [InputAction::Detach]
+    ));
+}
+
+#[test]
+fn scan_encoded_modifier_events_do_not_end_pending_prefix() {
+    let mut scanner = InputScanner::default();
+    let ctrl_release = b"\x1b[57442;1:3u";
+    let chord = b"\x1b[98;5:1u\x1b[57442;1:3u\x1b[98;1:3u\x1b[100u";
+    assert!(matches!(
+        scanner.scan(chord).as_slice(),
+        [InputAction::Forward(event), InputAction::Detach] if event == ctrl_release
+    ));
+
+    let unknown_chord = b"\x1b[98;5:1u\x1b[57442;1:3u\x1b[98;1:3u\x1b[120u";
+    assert_eq!(bytes(&scanner.scan(unknown_chord)), unknown_chord);
+}
+
+#[test]
+fn scan_encoded_prefix_releases_are_bounded() {
+    let mut scanner = InputScanner::default();
+    let mut input = b"\x1b[98;5:1u".to_vec();
+    for _ in 0..10 {
+        input.extend_from_slice(b"\x1b[98;5:3u");
+    }
+    let actions = scanner.scan(&input);
+    assert_eq!(
+        bytes(&actions),
+        &input[..input.len() - b"\x1b[98;5:3u".len()]
+    );
+    assert!(scanner.settled());
+}
+
+#[test]
+fn scan_encoded_ctrl_b_passthrough_preserves_wire_bytes() {
+    let mut scanner = InputScanner::default();
+    let unknown_chord = b"\x1b[98;5:1u\x1b[98;5:3u\x1b[120;1u";
+    assert_eq!(bytes(&scanner.scan(unknown_chord)), unknown_chord);
+    assert_eq!(
+        bytes(&scanner.scan(b"\x1b[98;5u\x1b[27;5;98~d")),
+        b"\x1b[98;5ud"
+    );
+    assert!(scanner.settled());
+
+    for input in [
+        &b"\x1b[98;7ud"[..],
+        &b"\x1b[97;5ud"[..],
+        &b"\x1b[<64;50;5M"[..],
+        &b"\x1b[I"[..],
+        &b"\x1b[1;40R"[..],
+        &b"\x1b[A"[..],
+    ] {
+        assert_eq!(bytes(&scanner.scan(input)), input);
+    }
+}
+
+#[test]
+fn scan_lone_escape_times_out_without_a_prefix() {
+    let mut scanner = InputScanner::default();
+    assert!(scanner.scan(b"\x1b").is_empty());
+    assert_eq!(scanner.escape_timeout(), KEY_ESCAPE_TIMEOUT);
+    assert_eq!(bytes(&scanner.flush_pending()), b"\x1b");
+    assert!(scanner.settled());
+    assert!(matches!(
+        scanner.scan(b"\x02d").as_slice(),
+        [InputAction::Detach]
+    ));
 }

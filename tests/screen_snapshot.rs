@@ -2905,6 +2905,40 @@ fn render_rows(rows: &[Vec<u8>]) -> String {
         .join("\n")
 }
 
+#[test]
+fn terminal_encoded_ctrl_b_opens_the_overlay_and_detaches() {
+    let harness = Harness::new();
+    let workspace = TempDir::new().expect("workspace root");
+    let id = start_session(&harness, workspace.path(), "extended-keys");
+    harness.run_ok(
+        &[
+            "send",
+            &id,
+            r#"printf 'EXTENDED-KEYS-%s\n' MARK"#,
+            "--enter",
+        ],
+        Duration::from_secs(5),
+    );
+    wait_for_screen_marker(&harness, &id, "EXTENDED-KEYS-MARK");
+
+    let mut client = PtyClient::spawn(&harness, &id, 24, 80);
+    client.wait_for(b"EXTENDED-KEYS-MARK", 0, "the session's snapshot");
+    let before_prefix = client.mark();
+    client.send(b"\x1b[98;5:1u\x1b[98;5:3u");
+    client.wait_for(OVERLAY_BOTTOM, before_prefix, "the encoded prefix overlay");
+
+    let before_escape = client.mark();
+    client.send(b"\x1b[27u");
+    client.wait_for(
+        b"EXTENDED-KEYS-MARK",
+        before_escape,
+        "the live screen restored after encoded Escape",
+    );
+
+    client.send(b"\x1b[27;5;98~d");
+    client.wait_exit();
+}
+
 /// The which-key overlay, end to end on a real terminal: a `Ctrl-b` the user
 /// hesitates on raises the keymap, and any key takes it away again and leaves
 /// the screen exactly as it was.

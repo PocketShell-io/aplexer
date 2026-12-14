@@ -26,30 +26,7 @@ pub(crate) fn spawn_input_thread(config: InputThreadConfig) {
 fn run_input_loop(config: InputThreadConfig) {
     let mut input = io::stdin();
     let mut buffer = [0u8; 8192];
-    // Ctrl-b (0x02) prefix state machine -- Ctrl-b d detaches,
-    // Ctrl-b ? flashes the key reference, Ctrl-b r redraws the live
-    // screen, Ctrl-b R opens the rename prompt, Ctrl-b s opens the
-    // session picker, Ctrl-b w opens the workspace picker, Ctrl-b c
-    // creates another session here, Ctrl-b
-    // n/p/N/P/l/1-9
-    // switch sessions, a second Ctrl-b is tmux's send-prefix (the pair
-    // delivers one Ctrl-b and nothing stays pending), anything else
-    // pending is not a real prefix (both
-    // bytes forward to the workload). See `InputScanner` for the byte-level
-    // rules and why this needs to survive across separate read() calls, not
-    // just within one buffer.
-    //
-    // Design choice: real tmux turns Ctrl-b into a standing "prefix" that
-    // consumes the next keystroke as a command (or no-ops/bells if
-    // unrecognized), never forwarding Ctrl-b itself to the pane. aplexer has
-    // no such command-prefix system and isn't growing one just for this, so
-    // the simplest reasonable behavior is used instead: a *bound* Ctrl-b
-    // sequence (d/?/r/R/s/w/c/n/p/N/P/l/1-9) is consumed; a Ctrl-b Ctrl-b
-    // pair is send-prefix, so the hint Claude Code prints for its
-    // run-in-background chord leaves nothing behind; anything else is
-    // not a prefix at all -- both bytes are forwarded through as ordinary
-    // input, so a program that wants a literal Ctrl-b (some editors and
-    // REPLs use it) isn't broken by this feature.
+    // Local shortcut chords, including terminal-encoded keys, can span reads.
     let mut scanner = InputScanner::default();
     // Sits between the chord scanner and the socket: while the pager is up it
     // consumes every byte (no keystroke reaches the workload -- the whole
@@ -65,13 +42,10 @@ fn run_input_loop(config: InputThreadConfig) {
     let mut overlay_armed = false;
 
     'outer: while config.active.load(Ordering::Relaxed) {
-        // The only two places this loop does not simply block on stdin, and
-        // they are mutually exclusive by construction (see
-        // `KEY_OVERLAY_DELAY`, which spells out why that matters): a
-        // half-typed arrow chord has `CHORD_ESCAPE_TIMEOUT` to complete, and
-        // a lone `Ctrl-b` has `KEY_OVERLAY_DELAY` before the keymap is drawn.
-        // The short-circuit keeps this free with nothing pending.
-        let chord_expired = scanner.awaiting_escape() && !readable(STDIN_FD, CHORD_ESCAPE_TIMEOUT);
+        // Bound the wait inside an escape sequence. A complete prefix has
+        // its own wait before the help overlay is shown.
+        let chord_expired =
+            scanner.awaiting_escape() && !readable(STDIN_FD, scanner.escape_timeout());
         if !chord_expired
             && !overlay_armed
             && scanner.awaiting_key()
@@ -163,12 +137,14 @@ fn read_input_actions(
         return InputPoll::Continue;
     }
 
-    let actions = scanner.scan(&buffer[..n]);
+    let mut actions = scanner.scan(&buffer[..n]);
     if scanner.settled() {
         *overlay_armed = false;
         // A key arrived, so the overlay is over before its action runs:
         // switches, flashes, and pager frames draw onto the restored screen.
-        dismiss_key_overlay(&config.status);
+        if dismiss_key_overlay(&config.status) {
+            actions.retain(|action| !matches!(action, InputAction::PrefixEscape(_)));
+        }
     }
     InputPoll::Actions(actions)
 }
@@ -180,7 +156,7 @@ fn handle_input_action(
     config: &InputThreadConfig,
 ) -> bool {
     match action {
-        InputAction::Forward(bytes) => {
+        InputAction::Forward(bytes) | InputAction::PrefixEscape(bytes) => {
             // Ordering matters: a Forward before a Switch goes to the old
             // session; a Forward after it goes to the new one because
             // `perform_switch` swaps the stream inside the writer mutex.

@@ -6,6 +6,9 @@ use super::*;
 pub(crate) enum InputAction {
     /// Ordinary input for the currently attached session.
     Forward(Vec<u8>),
+    /// Encoded Escape after a prefix. It cancels the visible help overlay or
+    /// forwards both keys to the workload.
+    PrefixEscape(Vec<u8>),
     /// `Ctrl-b d`.
     Detach,
     /// `Ctrl-b n/p/N/P/l/1-9`, and `Ctrl-b c` (which creates the session it
@@ -72,228 +75,341 @@ pub(crate) fn readable(_fd: i32, timeout: Duration) -> bool {
     aplexer::sys::windows::console::stdin_readable(timeout)
 }
 
-/// How long a `Ctrl-b ESC` may wait for the rest of an arrow-key sequence
-/// before the scanner concludes there is no arrow coming and forwards the
-/// withheld bytes to the workload.
-///
-/// The arrow chords (`Ctrl-b Left/Right/Up/Down`) are multi-byte -- `ESC [ C`
-/// in normal cursor mode, `ESC O C` in application cursor mode, which plenty
-/// of TUIs enable -- and a PTY read can split them anywhere, so the scanner
-/// has to be able to hold a half-typed one across `read()` calls. But a bare
-/// `Ctrl-b ESC` (a user reaching for the workload's own Escape, having
-/// touched the prefix key by accident) is indistinguishable from the first
-/// byte of an arrow until either the rest arrives or enough time passes, and
-/// holding it indefinitely would leave an editor sitting in insert mode with
-/// no idea why. So the wait is bounded: the input thread polls for this long
-/// while the scanner holds a partial chord and, on silence, flushes it
-/// through (`InputScanner::flush_pending`).
-///
-/// 100ms is far longer than the gap a terminal can put between the bytes of
-/// one escape sequence (they are written in a single `write`; a split is a
-/// buffer boundary, not a pause) and short enough to read as instant for the
-/// Escape case. It is only ever paid after a literal `Ctrl-b ESC`, never on
-/// ordinary input.
+/// An arrow or encoded key may cross a read boundary. Wait longer after a
+/// prefix, where an Escape may also dismiss the key overlay.
 pub(crate) const CHORD_ESCAPE_TIMEOUT: Duration = Duration::from_millis(100);
+/// A lone Escape may be the start of an encoded Ctrl-b. Keep ordinary Escape
+/// responsive while allowing split terminal writes to complete.
+pub(crate) const KEY_ESCAPE_TIMEOUT: Duration = Duration::from_millis(10);
+const MAX_KEY_SEQUENCE_LEN: usize = 48;
+const MAX_PREFIX_EVENTS: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct InputScanner {
+    // The local prompts can hand back a literal Ctrl-b read in their own loop.
     pub(crate) pending_ctrl_b: bool,
-    /// Bytes withheld *after* a `Ctrl-b` because they could still complete an
-    /// arrow chord: `ESC`, `ESC [`, or `ESC O`, and nothing else. Empty at
-    /// every other moment, which is what `awaiting_escape` reports. The
-    /// withheld `Ctrl-b` itself is implied (it is not stored here) and is
-    /// re-emitted ahead of these bytes whenever the sequence turns out not to
-    /// be a chord.
-    pub(crate) pending_escape: Vec<u8>,
+    // Preserve the wire representation for send-prefix and unbound chords.
+    encoded_prefix: Vec<u8>,
+    prefix_events: Vec<PrefixEvent>,
+    pending_escape: Vec<u8>,
+}
+
+struct PrefixEvent {
+    raw: Vec<u8>,
+    belongs_to_prefix: bool,
+}
+
+enum Key {
+    Byte(u8),
+    Arrow(SwitchTarget),
+    PrefixRelease { control: bool },
+    PrefixRepeat,
+    Modifier,
+    Escape,
+    Other,
+}
+
+enum Escape {
+    Incomplete,
+    Complete(Key),
+    Invalid,
 }
 
 impl InputScanner {
-    /// True while a partial arrow chord is held. The input thread uses this
-    /// to bound its wait for the rest (see `CHORD_ESCAPE_TIMEOUT`).
     pub(crate) fn awaiting_escape(&self) -> bool {
         !self.pending_escape.is_empty()
     }
 
-    /// True while a *lone* `Ctrl-b` is held with nothing after it yet -- the
-    /// hesitation the key overlay is armed on (`KEY_OVERLAY_DELAY`).
-    ///
-    /// Deliberately spelled as "prefix pending **and** nothing withheld after
-    /// it", even though `scan` already clears `pending_ctrl_b` before it ever
-    /// fills `pending_escape`: this is the predicate that makes the overlay's
-    /// deadline and `CHORD_ESCAPE_TIMEOUT` mutually exclusive, so it states
-    /// that exclusion rather than relying on a reader knowing the other
-    /// invariant.
+    /// The help overlay is armed only once a complete prefix is held.
     pub(crate) fn awaiting_key(&self) -> bool {
-        self.pending_ctrl_b && self.pending_escape.is_empty()
+        self.pending_ctrl_b && !self.awaiting_escape()
     }
 
-    /// True when nothing at all is withheld: no prefix, no partial chord.
-    /// The input thread reads this as "whatever the user was in the middle of
-    /// is resolved", which is when the overlay comes down.
     pub(crate) fn settled(&self) -> bool {
-        !self.pending_ctrl_b && self.pending_escape.is_empty()
+        !self.pending_ctrl_b && !self.awaiting_escape()
     }
 
-    /// Give up on a partial arrow chord and release what was withheld -- the
-    /// `Ctrl-b` and the escape bytes -- as ordinary input, exactly as the
-    /// "not a bound chord" fall-through in `scan` does.
-    ///
-    /// Deliberately does *not* flush a lone pending `Ctrl-b`: waiting
-    /// indefinitely for its second key is this keymap's documented behavior
-    /// (a chord is only a chord once its key arrives), and only the
-    /// multi-byte arrows introduced ambiguity worth timing out.
+    pub(crate) fn escape_timeout(&self) -> Duration {
+        if self.pending_ctrl_b {
+            CHORD_ESCAPE_TIMEOUT
+        } else {
+            KEY_ESCAPE_TIMEOUT
+        }
+    }
+
+    /// Release a partial escape and, if present, its prefix. A lone prefix
+    /// stays pending until the next key arrives.
     pub(crate) fn flush_pending(&mut self) -> Vec<InputAction> {
-        if self.pending_escape.is_empty() {
+        if !self.awaiting_escape() {
             return Vec::new();
         }
-        let mut out = vec![0x02];
+        let mut out = Vec::new();
+        self.finish_prefix(&mut out, true);
         out.append(&mut self.pending_escape);
         vec![InputAction::Forward(out)]
     }
 
-    /// Scan rules (docs/fast-session-switching-design.md section 5.1):
-    /// `Ctrl-b d` detaches; `?` flashes the key reference; `r` redraws the
-    /// live screen; `R` opens the rename prompt; `[` opens the scrollback
-    /// pager; `s` opens the session picker; `w` opens the workspace picker;
-    /// `n` creates another session in
-    /// this workspace and switches to it; `Right`/`Left` move between the
-    /// sessions of this workspace and `Down`/`Up` between workspaces;
-    /// `N P l 1-9` switch. A second `Ctrl-b` while one is pending is
-    /// tmux's send-prefix: the withheld byte forwards and the second is
-    /// consumed, so nothing stays pending. Anything else pending is "not
-    /// a real prefix" --
-    /// the withheld `Ctrl-b` byte is forwarded and the current byte is
-    /// reprocessed normally, so unbound `Ctrl-b` sequences still pass
-    /// through to the workload untouched.
+    fn finish_prefix(&mut self, out: &mut Vec<u8>, forward: bool) {
+        if !std::mem::take(&mut self.pending_ctrl_b) {
+            return;
+        }
+        if forward {
+            if self.encoded_prefix.is_empty() {
+                out.push(0x02);
+            } else {
+                out.extend_from_slice(&self.encoded_prefix);
+            }
+        }
+        self.encoded_prefix.clear();
+        for event in self.prefix_events.drain(..) {
+            if forward || !event.belongs_to_prefix {
+                out.extend_from_slice(&event.raw);
+            }
+        }
+    }
+
+    fn defer_event(&mut self, raw: &[u8], belongs_to_prefix: bool, out: &mut Vec<u8>) {
+        if self.prefix_events.len() == MAX_PREFIX_EVENTS {
+            self.finish_prefix(out, true);
+            out.extend_from_slice(raw);
+        } else {
+            self.prefix_events.push(PrefixEvent {
+                raw: raw.to_vec(),
+                belongs_to_prefix,
+            });
+        }
+    }
+
     pub(crate) fn scan(&mut self, buffer: &[u8]) -> Vec<InputAction> {
         let mut actions = Vec::new();
-        let mut out: Vec<u8> = Vec::new();
-        let mut i = 0;
-        while i < buffer.len() {
-            let byte = buffer[i];
-            // Mid-arrow: `pending_escape` is only ever non-empty between the
-            // `ESC` of a possible `Ctrl-b <arrow>` and its final byte, and
-            // `pending_ctrl_b` is cleared before we get here, so the two
-            // states cannot both be live.
-            if !self.pending_escape.is_empty() {
-                let complete = match (self.pending_escape.len(), byte) {
-                    // Both encodings: CSI (`ESC [`, normal cursor mode) and
-                    // SS3 (`ESC O`, application cursor mode). A TUI can flip
-                    // the terminal into either, so binding only one of them
-                    // would make the arrows work until the workload changed
-                    // its mind.
-                    (1, b'[') | (1, b'O') => {
+        let mut out = Vec::new();
+        for &byte in buffer {
+            if self.awaiting_escape() {
+                match classify_escape(&self.pending_escape, byte) {
+                    Escape::Incomplete => {
                         self.pending_escape.push(byte);
-                        i += 1;
                         continue;
                     }
-                    (2, b'A') => Some(SwitchTarget::PrevWorkspace),
-                    (2, b'B') => Some(SwitchTarget::NextWorkspace),
-                    (2, b'C') => Some(SwitchTarget::Next),
-                    (2, b'D') => Some(SwitchTarget::Prev),
-                    _ => None,
-                };
-                match complete {
-                    Some(target) => {
-                        self.pending_escape.clear();
-                        if !out.is_empty() {
-                            actions.push(InputAction::Forward(std::mem::take(&mut out)));
+                    Escape::Complete(key) => {
+                        let mut raw = std::mem::take(&mut self.pending_escape);
+                        raw.push(byte);
+                        if self.scan_key(key, &raw, &mut actions, &mut out) {
+                            return actions;
                         }
-                        actions.push(InputAction::Switch(target));
-                        i += 1;
                         continue;
                     }
-                    None => {
-                        // Not an arrow after all (`Ctrl-b ESC`, `Ctrl-b ESC [ H`,
-                        // ...): release the withheld `Ctrl-b` and escape bytes
-                        // and reprocess this byte normally -- it may itself be
-                        // a fresh `Ctrl-b`, so `i` does not advance.
-                        out.push(0x02);
+                    Escape::Invalid => {
+                        // This byte can start another key, including Escape
+                        // or Ctrl-b. Forward only what was already held.
+                        self.finish_prefix(&mut out, true);
                         out.append(&mut self.pending_escape);
-                        continue;
                     }
                 }
             }
-            if self.pending_ctrl_b {
-                self.pending_ctrl_b = false;
-                // `ESC` after the prefix is the start of a possible arrow
-                // chord; withhold it until the following bytes say which.
-                if byte == 0x1b {
-                    self.pending_escape.push(byte);
-                    i += 1;
-                    continue;
-                }
-                let action = match byte {
-                    b'd' => {
-                        if !out.is_empty() {
-                            actions.push(InputAction::Forward(std::mem::take(&mut out)));
-                        }
-                        actions.push(InputAction::Detach);
-                        return actions;
-                    }
-                    b'?' => Some(InputAction::Help),
-                    b'r' => Some(InputAction::Redraw),
-                    b'R' => Some(InputAction::Rename),
-                    b'[' => Some(InputAction::Scroll),
-                    // The product ask, on the key the user asked for. Session
-                    // navigation lives on the arrows (above), so `n` is free
-                    // to mean "new" the way it reads. `p` is deliberately
-                    // *unbound*: it was only ever the other half of `n`/`p`,
-                    // and leaving it as a lone "previous" next to an `n` that
-                    // creates would be a trap. It falls through untouched.
-                    b'n' => Some(InputAction::Switch(SwitchTarget::New)),
-                    b's' => Some(InputAction::Sessions),
-                    // Workspace navigation lives on the arrows (above), so
-                    // `w` reads as what it is: the workspace list.
-                    b'w' => Some(InputAction::Workspaces),
-                    b'N' => Some(InputAction::Switch(SwitchTarget::NextGlobal)),
-                    b'P' => Some(InputAction::Switch(SwitchTarget::PrevGlobal)),
-                    b'l' => Some(InputAction::Switch(SwitchTarget::Last)),
-                    b'1'..=b'9' => Some(InputAction::Switch(SwitchTarget::Index(
-                        (byte - b'0') as usize,
-                    ))),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    if !out.is_empty() {
-                        actions.push(InputAction::Forward(std::mem::take(&mut out)));
-                    }
-                    actions.push(action);
-                    i += 1;
-                    continue;
-                }
-                if byte == 0x02 {
-                    // tmux's send-prefix: a Ctrl-b arriving while one is
-                    // withheld forwards the withheld byte and is itself
-                    // consumed -- the pair is complete, nothing stays
-                    // pending. Reprocessing it as a fresh prefix would
-                    // strand one exactly when a workload has finished
-                    // consuming the key: Claude Code's `Ctrl-b Ctrl-b`
-                    // background hint leaves the user hands-off, and the
-                    // 350ms-old leftover would then pop the key overlay
-                    // over a screen they did not ask to cover -- or turn
-                    // the first keystroke after the pair into a chord
-                    // (`d` would detach).
-                    out.push(0x02);
-                    i += 1;
-                    continue;
-                }
-                // Not a bound chord: forward the withheld Ctrl-b and
-                // reprocess this byte normally -- do not advance `i`.
-                out.push(0x02);
-                continue;
+            if byte == 0x1b {
+                self.pending_escape.push(byte);
+            } else if self.scan_key(Key::Byte(byte), &[byte], &mut actions, &mut out) {
+                return actions;
             }
-            if byte == 0x02 {
-                self.pending_ctrl_b = true;
-                i += 1;
-                continue;
-            }
-            out.push(byte);
-            i += 1;
         }
         if !out.is_empty() {
             actions.push(InputAction::Forward(out));
         }
         actions
     }
+
+    /// Returns true on detach, when the rest of the read is discarded.
+    fn scan_key(
+        &mut self,
+        key: Key,
+        raw: &[u8],
+        actions: &mut Vec<InputAction>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        match key {
+            Key::Byte(0x02) => {
+                if self.pending_ctrl_b {
+                    // tmux's send-prefix delivers one Ctrl-b to the workload.
+                    self.finish_prefix(out, true);
+                } else {
+                    self.pending_ctrl_b = true;
+                    if raw != [0x02] {
+                        self.encoded_prefix.extend_from_slice(raw);
+                    }
+                }
+                return false;
+            }
+            Key::PrefixRelease { control } => {
+                if !self.encoded_prefix.is_empty() {
+                    // A release can arrive after the Control key went up.
+                    self.defer_event(raw, true, out);
+                } else if !control {
+                    out.extend_from_slice(raw);
+                }
+                return false;
+            }
+            Key::PrefixRepeat if self.pending_ctrl_b => {
+                self.defer_event(raw, true, out);
+                return false;
+            }
+            Key::Modifier if self.pending_ctrl_b => {
+                self.defer_event(raw, false, out);
+                return false;
+            }
+            _ => {}
+        }
+
+        if self.pending_ctrl_b {
+            if matches!(key, Key::Escape) {
+                if !out.is_empty() {
+                    actions.push(InputAction::Forward(std::mem::take(out)));
+                }
+                let mut escaped = Vec::new();
+                self.finish_prefix(&mut escaped, true);
+                escaped.extend_from_slice(raw);
+                actions.push(InputAction::PrefixEscape(escaped));
+                return false;
+            }
+            if let Some(action) = binding(key) {
+                self.finish_prefix(out, false);
+                if !out.is_empty() {
+                    actions.push(InputAction::Forward(std::mem::take(out)));
+                }
+                let detach = matches!(action, InputAction::Detach);
+                actions.push(action);
+                return detach;
+            }
+            self.finish_prefix(out, true);
+        }
+        out.extend_from_slice(raw);
+        false
+    }
+}
+
+fn binding(key: Key) -> Option<InputAction> {
+    Some(match key {
+        Key::Arrow(target) => InputAction::Switch(target),
+        Key::Byte(b'd') => InputAction::Detach,
+        Key::Byte(b'?') => InputAction::Help,
+        Key::Byte(b'r') => InputAction::Redraw,
+        Key::Byte(b'R') => InputAction::Rename,
+        Key::Byte(b'[') => InputAction::Scroll,
+        Key::Byte(b'n') => InputAction::Switch(SwitchTarget::New),
+        Key::Byte(b's') => InputAction::Sessions,
+        Key::Byte(b'w') => InputAction::Workspaces,
+        Key::Byte(b'N') => InputAction::Switch(SwitchTarget::NextGlobal),
+        Key::Byte(b'P') => InputAction::Switch(SwitchTarget::PrevGlobal),
+        Key::Byte(b'l') => InputAction::Switch(SwitchTarget::Last),
+        Key::Byte(byte @ b'1'..=b'9') => {
+            InputAction::Switch(SwitchTarget::Index((byte - b'0') as usize))
+        }
+        _ => return None,
+    })
+}
+
+fn classify_escape(held: &[u8], byte: u8) -> Escape {
+    match held {
+        [0x1b] if matches!(byte, b'[' | b'O') => Escape::Incomplete,
+        [0x1b, b'O'] if (0x40..=0x7e).contains(&byte) => {
+            Escape::Complete(arrow(byte).unwrap_or(Key::Other))
+        }
+        [0x1b, b'[', ..] if (0x40..=0x7e).contains(&byte) => {
+            Escape::Complete(csi_key(&held[2..], byte))
+        }
+        [0x1b, b'[', ..] if (0x20..=0x3f).contains(&byte) && held.len() < MAX_KEY_SEQUENCE_LEN => {
+            Escape::Incomplete
+        }
+        _ => Escape::Invalid,
+    }
+}
+
+fn arrow(byte: u8) -> Option<Key> {
+    Some(Key::Arrow(match byte {
+        b'A' => SwitchTarget::PrevWorkspace,
+        b'B' => SwitchTarget::NextWorkspace,
+        b'C' => SwitchTarget::Next,
+        b'D' => SwitchTarget::Prev,
+        _ => return None,
+    }))
+}
+
+fn decimal(bytes: &[u8]) -> Option<u32> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn csi_key(params: &[u8], final_byte: u8) -> Key {
+    if params.is_empty() {
+        return arrow(final_byte).unwrap_or(Key::Other);
+    }
+    let mut fields = params.split(|&b| b == b';');
+    let code = fields.next().unwrap_or_default();
+    let mut modifiers = fields.next().unwrap_or(b"1").split(|&b| b == b':');
+    let Some(modifiers_value) = modifiers.next().and_then(decimal) else {
+        return Key::Other;
+    };
+    // Modifiers are one-based. Caps Lock and Num Lock don't affect bindings.
+    let Some(modifiers_value) = modifiers_value.checked_sub(1) else {
+        return Key::Other;
+    };
+    let modifiers_value = modifiers_value & !(64 | 128);
+    let event = modifiers.next().unwrap_or(b"1");
+
+    if code == b"1" && modifiers_value == 0 && event == b"1" {
+        if let Some(key) = arrow(final_byte) {
+            return key;
+        }
+    }
+
+    let (code, shifted) = match final_byte {
+        // CSI u: primary key, optional shifted/base-layout keys, modifiers,
+        // event type, and optional associated text.
+        b'u' => {
+            let mut keys = code.split(|&b| b == b':');
+            (keys.next().and_then(decimal), keys.next().and_then(decimal))
+        }
+        // xterm modifyOtherKeys: CSI 27 ; modifiers ; key ~
+        b'~' if code == b"27" => (fields.next().and_then(decimal), None),
+        _ => return Key::Other,
+    };
+    let Some(code) = code else {
+        return Key::Other;
+    };
+
+    if final_byte == b'u' && (57441..=57454).contains(&code) {
+        // Kitty can report the modifier keys themselves in all-keys mode.
+        return Key::Modifier;
+    }
+
+    if matches!(u8::try_from(code), Ok(b'b' | b'B')) {
+        match (modifiers_value, event) {
+            (4, b"1") => return Key::Byte(0x02),
+            (4, b"2") => return Key::PrefixRepeat,
+            (0 | 4, b"3") => {
+                return Key::PrefixRelease {
+                    control: modifiers_value == 4,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    if code == 27 && modifiers_value == 0 && event == b"1" {
+        return Key::Escape;
+    }
+
+    if event == b"1" && matches!(modifiers_value, 0 | 1) {
+        let code = if modifiers_value == 1 {
+            shifted.unwrap_or(code)
+        } else {
+            code
+        };
+        if let Ok(byte @ b' '..=b'~') = u8::try_from(code) {
+            return Key::Byte(if modifiers_value == 1 {
+                byte.to_ascii_uppercase()
+            } else {
+                byte
+            });
+        }
+    }
+    Key::Other
 }
