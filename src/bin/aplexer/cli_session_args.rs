@@ -333,14 +333,19 @@ pub(crate) struct SendArgs {
 pub(crate) struct CaptureArgs {
     #[command(flatten)]
     pub(crate) target: TargetArgs,
-    /// How many history bytes to read (default: a recent tail)
+    /// How many history bytes to read before removing terminal codes
+    /// (default: a recent tail)
     #[arg(long)]
     pub(crate) bytes: Option<usize>,
+    /// Preserve the original terminal bytes from history. JSON history
+    /// captures also preserve the original bytes.
+    #[arg(long, conflicts_with = "screen")]
+    pub(crate) raw: bool,
     /// Write the bytes to this file instead of stdout
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,
     /// Capture the rendered current screen (docs/terminal-state-design.md
-    /// section 8) instead of raw history bytes -- a "richer PocketShell
+    /// section 8) instead of history -- a "richer PocketShell
     /// preview" of what the session's screen actually looks like right now,
     /// for a few hundred to a few thousand bytes, rather than an arbitrary
     /// tail of the byte stream. Ignores --bytes.

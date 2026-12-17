@@ -147,6 +147,50 @@ fn persisted_history_remains_available_for_terminal_and_dead_workers() {
 }
 
 #[test]
+fn history_capture_strips_terminal_codes_and_raw_capture_preserves_them() {
+    let harness = Harness::new();
+    let mut history = b"\x1b[31mhello, ".to_vec();
+    history.extend_from_slice("世界".as_bytes());
+    history.extend_from_slice(
+        b"\x1b[0m\r\n\x1b]0;window title\x07progress\t1%\rprogress\t2%\x1bPignored\x1b\\",
+    );
+    history.extend_from_slice(b"\x1b[3;1Hnext\x1b[2Cline");
+    for _ in 0..64 {
+        history.extend_from_slice(b"\x1b[?2026h\x1b[23;3H\x1b[?2026l");
+    }
+    let record = harness.record(Phase::Exited, None, &history);
+
+    let output = harness.capture(&record);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        "hello, 世界\r\nprogress\t1%\nprogress\t2%\nnext line".as_bytes()
+    );
+
+    let raw = harness
+        .command()
+        .args(["capture", &record.id.to_string(), "--raw"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success(), "{raw:?}");
+    assert_eq!(raw.stdout, history);
+}
+
+#[test]
+fn history_capture_explains_a_control_only_tail() {
+    let harness = Harness::new();
+    let record = harness.record(Phase::Exited, None, b"visible\r\n\x1b[?25h");
+    let output = harness
+        .command()
+        .args(["capture", &record.id.to_string(), "--bytes", "6"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No readable text"));
+}
+
+#[test]
 fn json_capture_base64_preserves_arbitrary_bytes_without_lossy_utf8() {
     let harness = Harness::new();
     let record = harness.record(Phase::Exited, None, &[0x00, 0xff, b'A', 0x80]);

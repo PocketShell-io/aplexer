@@ -39,6 +39,79 @@ pub(crate) fn capture_json_value(record: &SessionRecord, data: &[u8]) -> Value {
     value
 }
 
+#[derive(Default)]
+struct HistoryText {
+    text: String,
+    pending_cr: bool,
+    cursor_row: Option<u16>,
+    last_written_row: Option<u16>,
+    cursor_moved: bool,
+}
+
+impl vte::Perform for HistoryText {
+    fn print(&mut self, c: char) {
+        if c == '\t' || !c.is_control() {
+            let carriage_return = std::mem::take(&mut self.pending_cr);
+            let cursor_moved = std::mem::take(&mut self.cursor_moved);
+            if carriage_return {
+                self.text.push('\n');
+            } else if cursor_moved && !self.text.is_empty() && !self.text.ends_with('\n') {
+                if self.cursor_row.is_none() || self.cursor_row != self.last_written_row {
+                    self.text.push('\n');
+                } else if !c.is_whitespace() && !self.text.ends_with(char::is_whitespace) {
+                    self.text.push(' ');
+                }
+            }
+            self.text.push(c);
+            self.last_written_row = self.cursor_row;
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            // Progress displays use bare CR to overwrite a line. Keep each
+            // update readable while preserving ordinary CRLF line endings.
+            b'\r' => self.pending_cr = true,
+            b'\n' => {
+                if std::mem::take(&mut self.pending_cr) {
+                    self.text.push('\r');
+                }
+                self.text.push('\n');
+                self.cursor_row = None;
+                self.cursor_moved = false;
+            }
+            b'\t' => self.print('\t'),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        if ignore || !intermediates.is_empty() {
+            return;
+        }
+        // Full-screen apps place text with cursor motions instead of LF
+        // and spaces. Use separators when they actually print again.
+        match action {
+            'H' | 'f' | 'd' => {
+                self.cursor_row = Some(params.iter().next().map_or(1, |p| p[0].max(1)));
+                self.cursor_moved = true;
+            }
+            'A' | 'B' | 'E' | 'F' => {
+                self.cursor_row = None;
+                self.cursor_moved = true;
+            }
+            'C' | 'G' | 'a' | '`' => self.cursor_moved = true,
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn cmd_capture(paths: &Paths, args: CaptureArgs, json_output: bool) -> Result<()> {
     let record = resolve(paths, &args.target)?;
     let data = if args.screen {
@@ -99,6 +172,15 @@ pub(crate) fn cmd_capture(paths: &Paths, args: CaptureArgs, json_output: bool) -
     // form, just a different encoding of the same picture.
     let data = if args.svg {
         capture_svg_document(paths, &record, &data).into_bytes()
+    } else if !args.screen && !args.raw && !json_output {
+        let mut history = HistoryText::default();
+        vte::Parser::new().advance(&mut history, &data);
+        if history.text.trim().is_empty() {
+            eprintln!("No readable text in the captured history. Use --screen --plain to view the session screen.");
+            Vec::new()
+        } else {
+            history.text.into_bytes()
+        }
     } else {
         data
     };

@@ -72,7 +72,8 @@ pub(crate) const SEND_EXAMPLES: &str = r#"Examples:
 "#;
 
 pub(crate) const CAPTURE_EXAMPLES: &str = r#"Examples:
-  a capture review                   recent output, as received bytes
+  a capture review                   recent output, as readable text
+  a capture review --raw             recent output, as received bytes
   a capture review --screen --plain  the screen right now, as plain text
   a capture review --bytes 8192      read more (or fewer) history bytes
   a capture review -o tail.log       write to a file instead of stdout

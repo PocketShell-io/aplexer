@@ -258,8 +258,14 @@ Anything you can do attached, you can do scripted:
 # type into a session (any selector works: tag, workspace:tag, or UUID prefix)
 a send review "cargo test" --enter
 
-# peek at what a session shows right now
-a capture review --screen
+# read recent output as text
+a capture review
+
+# peek at what a session shows right now as text
+a capture review --screen --plain
+
+# preserve the original terminal bytes
+a capture review --raw -o output.pty
 
 # the same view as a standalone SVG picture (colors, cursor, status bar)
 a capture review --screen --svg -o review.svg
@@ -645,7 +651,7 @@ print(a.capture("api:review").decode(errors="replace"))
 | `a snapshot` | `list`, always machine-readable |
 | `a attach` / `open` | attach to a session's live PTY |
 | `a send` | type into a session without attaching |
-| `a capture` | print captured output or the rendered screen (`--screen --svg` for a picture of the session's view) |
+| `a capture` | print recent output as text (`--raw` for terminal bytes, `--screen --plain` for the current screen, `--screen --svg` for a picture) |
 | `a status` / `show` | phase, exit info, liveness, live process/CPU usage |
 | `a kill` | signal a session's workload and clean up |
 | `a forget` | drop a dead session's records |

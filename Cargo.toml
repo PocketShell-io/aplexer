@@ -29,6 +29,7 @@ unicode-segmentation = "1.12"
 unicode-width = "0.2"
 uuid = { version = "1.8", features = ["v4", "v7", "serde"] }
 vt100 = "0.16"
+vte = "0.15"
 pyo3 = { version = "0.25", optional = true, features = ["extension-module", "abi3-py311"] }
 
 [target.'cfg(unix)'.dependencies]
